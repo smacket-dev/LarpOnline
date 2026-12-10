@@ -7,9 +7,9 @@ Larp Online is a community free-roam multiplayer mod for Larp. Friends can join 
 1. Download `larp-online-playtest-windows-x64.zip` from [GitHub Releases](https://github.com/smacket-dev/LarpOnline/releases). It includes the mod, server tools, config template, and guides. Linux x64 hosts can use the separate server bundle.
 2. Use Windows x64 with a working [Larp](https://github.com/larpcity/larp) installation and the supported Xbox Series master game build with hash prefix `b99f876b74d4a77f`.
 3. Extract the ZIP and put `larp_online.dll` in `Larp\mods`. Launch Larp once to create `larp_online.ini` beside the DLL.
-4. Load into free roam. Use `/servers` and `/join NUMBER` for the public directory, or follow the [player guide](docs/PLAYING.md) to join a friend.
+4. Load into free roam. Follow the [player guide](docs/PLAYING.md) to browse the directory or join a friend.
 
-Press **F10** to switch between story and the configured server, **T** to chat, **/** for commands, and **F9** to toggle the overlay. Use the server and DLL from the same release.
+Press **F1** to toggle the Online HUD and **F2** to switch between story and the configured server. On a Larp build with overlay input capture, **F3** opens chat and **F4** starts a slash command. The Windows ZIP includes a [PowerShell command helper](docs/PLAYING.md#send-commands-from-powershell) for other Larp builds. Use the server and DLL from the same release.
 
 ## Server directory
 

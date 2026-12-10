@@ -31,6 +31,8 @@ The check waits up to five seconds for the relay to welcome it. It verifies the 
 1. Close Larp, copy `larp_online.dll` into `Larp\mods`, and start Larp again. The mod creates `larp_online.ini` in that folder if needed.
 2. Load into story free roam near the agreed meeting spot. Set `server` to the host's LAN address with port `7788` and `fingerprint` to the value the relay printed. Give each player a different `name`. Keep `mode = story` for startup.
 3. Press **F2** to switch between Online and Story. Press **F1** to show or hide the Online HUD, **F3** to open chat, or **F4** to start a slash command such as `/story`. Press **Enter** to send or **Escape** to close chat. Use `/join larp://HOST:PORT?pin=FINGERPRINT` for a different server.
+
+F3 and F4 require Larp's overlay input-capture export. Use the [PowerShell command helper](docs/PLAYING.md#send-commands-from-powershell) on builds without that export.
 4. Text chat requires a Larp build with the `LarpSetOverlayInputCapture` export, such as the paired v1.3.0-local build. While chat is open, Larp holds keyboard, mouse, and controller input from the game. Release any held controls after sending or cancelling to resume play.
 
 ## Run two clients on one PC

@@ -18,13 +18,13 @@ server = 192.168.1.50:7788
 fingerprint = PASTE_THE_HOSTS_64_HEX_DIGIT_FINGERPRINT
 ```
 
-Add `password =` followed by the host's password if the server uses one. Use **F10** in free roam to connect using this file. If the host sends a `larp://` invite instead, open the command bar and use `/join` followed by the complete invite.
+Add `password =` followed by the host's password if the server uses one. Use **F2** in free roam to connect using this file. If the host sends a `larp://` invite instead, use `/join` followed by the complete invite in the command bar or with the PowerShell helper below.
 
-Wait for the connected notice. If the connection fails, check the address, port and fingerprint with the host. Restarting the game is unnecessary after editing the address or fingerprint. Return to story first, save the changes, and press **F10** to join again.
+Wait for the connected notice. If the connection fails, check the address, port and fingerprint with the host. Restarting the game is unnecessary after editing the address or fingerprint. Return to story first, save the changes, and press **F2** to join again.
 
 ## Browse public servers
 
-Press **/** to open commands. Use `/servers`, choose the number shown beside a server, then enter `/join NUMBER`. For a longer list, use `/servers PAGE` to select a different page and use a number from that page. The directory pins the certificate for the chosen server. An empty list means the directory has no eligible entries at that refresh. Private sessions still work by address or invite.
+Press **F4** on a Larp build with overlay input capture, or use the PowerShell helper below. Run `/servers`, choose the number shown beside a server, then run `/join NUMBER`. For a longer list, use `/servers PAGE` to select a different page and use a number from that page. The directory pins the certificate for the chosen server. An empty list means the directory has no eligible entries at that refresh. Private sessions still work by address or invite.
 
 To browse a custom directory, set `servers` in `larp_online.ini` to its HTTPS URL or a local JSON path. Relative paths start beside the DLL. Remove the setting to use the default feed again.
 
@@ -32,21 +32,36 @@ To browse a custom directory, set `servers` in `larp_online.ini` to its HTTPS UR
 
 | Input | Action |
 |---|---|
-| **F10** | Join the configured server or return to story |
-| **F9** | Show or hide the overlay |
-| **T** | Open chat. Type a message and press **Enter**. |
-| **/** | Open commands. Press **Escape** to dismiss the bar. |
+| **F2** | Join the configured server or return to story |
+| **F1** | Show or hide the Online HUD |
+| **F3** | Open chat. Type a message and press **Enter**. |
+| **F4** | Open commands. Press **Escape** to dismiss the bar. |
 | `/story` | Leave and return to your recorded story position |
 | `/join INVITE` | Join a specific server |
 | `/clock 17 45` | Set 24-hour in-game time |
 | `/weather rain` | Set weather using a supported name, such as `rain` or `clear` |
 | `/help` | Show the command shortcuts |
 
+Typing in the overlay requires a Larp build with overlay input capture. Keyboard, mouse, and controller input are held from the game until you close chat and release any held controls.
+
 Use the game's normal vehicle controls to approach, enter, and leave vehicles. Shared seats and driver handoff are still being tested. The in-game overlay shows connection status, other players, chat, and world settings. Public servers disable PvP.
+
+## Send commands from PowerShell
+
+If F3 or F4 reports that Larp needs overlay input capture, leave the game running and open PowerShell in the extracted playtest ZIP folder. Set `$mods` to the directory containing your installed DLL. The Online HUD and `larp_online.log` show the replies. Run one command at a time and wait for its reply before sending the next one.
+
+```powershell
+$mods = 'C:\Games\Larp\mods'
+.\tools\send-larp-online-command.ps1 -ModDirectory $mods -Command 'servers'
+.\tools\send-larp-online-command.ps1 -ModDirectory $mods -Command 'join 1'
+.\tools\send-larp-online-command.ps1 -ModDirectory $mods -Command 'chat Meet at the pier'
+```
+
+Use the same helper for `online`, `story`, `join INVITE`, `servers PAGE`, `clock 17 45`, and `weather rain`. It queues the command beside the DLL using `larp_online.cmd`. For an isolated test profile, use the mod directory printed by the isolated launcher.
 
 ## Story saves and optional regions
 
-Save your story game before going online. The mod blocks story-save writes during an online session. To leave, use **F10** or `/story` and allow the character to return to the story position before saving. Keep a separate test profile if you are testing a new build. The Windows ZIP includes the isolated launcher described in [the playtest guide](../PLAYTEST.md).
+Save your story game before going online. The mod blocks story-save writes during an online session. To leave, use **F2** or `/story` and allow the character to return to the story position before saving. Keep a separate test profile if you are testing a new build. The Windows ZIP includes the isolated launcher described in [the playtest guide](../PLAYTEST.md).
 
 Hosts and players can load a local secret-region TSV using `secrets = path/to/regions.tsv`. Use the same bounds for the supported game build on each PC. The first row should contain the following tab-separated column names.
 
