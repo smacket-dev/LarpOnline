@@ -1,0 +1,20 @@
+[Unit]
+Description=Larp Online game server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=larp-online
+Group=larp-online
+StateDirectory=larp-online
+WorkingDirectory=/var/lib/larp-online
+ExecStart=/opt/larp-online/larp-online-server --bind 0.0.0.0:7788 --dir /var/lib/larp-online --no-pvp
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

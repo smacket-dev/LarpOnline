@@ -1,0 +1,61 @@
+name: Public server directory
+
+on:
+  pull_request:
+    paths:
+      - 'server-directory/**'
+      - 'crates/larp-online-net/**'
+      - 'crates/larp-online-server/**'
+      - 'tools/update-server-feed.sh'
+      - '.github/workflows/server-directory.yml'
+  push:
+    paths:
+      - 'server-directory/**'
+      - 'crates/larp-online-net/**'
+      - 'crates/larp-online-server/**'
+      - 'tools/update-server-feed.sh'
+      - '.github/workflows/server-directory.yml'
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate proposed entries without contacting servers
+        run: cargo run --locked --package larp-online-server --bin larp-online-list-check -- --validate-registry server-directory/registry.json server-directory/relays.txt
+
+  refresh:
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-server-directory
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Build the current feed from reviewed entries
+        run: >-
+          cargo run --release --locked --package larp-online-server --bin larp-online-list-check
+          -- --refresh server-directory/registry.json server-directory/relays.txt
+          > "$RUNNER_TEMP/servers.json"
+      - name: Publish servers.json to the feed branch
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: bash tools/update-server-feed.sh "$RUNNER_TEMP/servers.json"

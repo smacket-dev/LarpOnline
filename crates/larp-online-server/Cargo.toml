@@ -1,0 +1,13 @@
+[package]
+name = "larp-online-server"
+description = "Self-hosted server for larp-online."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-online-net = { path = "../larp-online-net" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1", features = ["rt", "macros"] }

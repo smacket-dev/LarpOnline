@@ -1,0 +1,12 @@
+[package]
+name = "larp-online-scan"
+description = "Offline analysis of the title executable for larp-online: finds hook candidates. Reads the user's file; writes nothing into the repository."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }

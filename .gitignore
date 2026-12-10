@@ -1,0 +1,7 @@
+target/
+screenshots/
+larp_online.ini
+larp_online.cmd
+larp_online.log
+larp-online-server.cert.der
+larp-online-server.key.der

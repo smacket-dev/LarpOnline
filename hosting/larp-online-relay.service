@@ -1,0 +1,19 @@
+[Unit]
+Description=Larp Online UDP relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=larp-online
+Group=larp-online
+EnvironmentFile=/etc/larp-online/relay.env
+ExecStart=/opt/larp-online/larp-online-relay --public 0.0.0.0:7789 --tunnel 0.0.0.0:7790
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
