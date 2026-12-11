@@ -62,6 +62,7 @@ fn update_player(base: u64, player: &Player, ped: u64, position: [f32; 3]) {
         crate::online::remember_story_position(position);
     }
     let heading = crate::player::heading(ped).unwrap_or(0.0);
+    crate::transition::tick_preview(base, ped, position, heading);
     let model = crate::experiment::ped_model_token(ped).and_then(crate::experiment::ped_asset_hash);
     let peers = crate::online::peer_positions().unwrap_or_default();
     let (weapon, health, combat_flags) = crate::combat::on_tick(ped, position, heading, &peers, online);

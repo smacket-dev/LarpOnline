@@ -917,6 +917,10 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
                 crate::transition::start(base);
                 continue;
             }
+            "switch-preview" => {
+                crate::transition::request_preview(base);
+                continue;
+            }
             "menu" => {
                 crate::overlay::request_menu();
                 continue;
