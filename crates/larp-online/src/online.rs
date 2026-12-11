@@ -33,6 +33,11 @@ struct MissionSync {
 static MISSION: Mutex<MissionSync> = Mutex::new(MissionSync {
     host: 0, sent_phase: None, missing_once: false,
 });
+static LOCAL_PROLOGUE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn local_prologue_active() -> bool {
+    LOCAL_PROLOGUE.load(Ordering::Acquire)
+}
 
 /// Called from the game thread each frame with the player's state.
 pub fn publish(state: LocalState) {
@@ -51,6 +56,7 @@ fn local() -> Option<LocalState> {
     let l = LOCAL.lock().ok()?;
     let (mut s, at) = (*l)?;
     s.save_checkpoint &= matches!(*profile, ProfileState::Writable);
+    s.save_checkpoint &= !local_prologue_active();
     (at.elapsed() < PLAYER_STATE_LIFETIME).then_some(s)
 }
 
@@ -186,7 +192,11 @@ fn on_event(e: Event, has_profile_key: bool) {
         Event::Disconnected(why) => {
             *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = ProfileState::Disabled;
             MY_ID.store(0, Ordering::Release);
-            *MISSION.lock().unwrap_or_else(|e| e.into_inner()) = MissionSync::default();
+            {
+                let mut mission = MISSION.lock().unwrap_or_else(|e| e.into_inner());
+                LOCAL_PROLOGUE.store(false, Ordering::Release);
+                *mission = MissionSync::default();
+            }
             crate::native::retain_remote_model(|_| false);
             crate::native::clear_server_doors();
             crate::puppet::ambient_source(0);
@@ -574,6 +584,11 @@ pub fn remember_story_position(position: [f32; 3]) {
 pub fn resume_profile(ped: u64, position: [f32; 3]) -> bool {
     let Ok(mut profile) = PROFILE.try_lock() else { return true };
     let ProfileState::Restoring(resume) = &mut *profile else { return false };
+    if local_prologue_active() {
+        *profile = ProfileState::Protected;
+        log::line("profile: kept saved checkpoint while the native prologue is active");
+        return false;
+    }
     let entry = *STORY_AT.lock().unwrap_or_else(|e| e.into_inner());
     let on_foot = crate::vehicle::confirmed_on_foot(ped);
     let progress = resume.update(position, on_foot, Instant::now(), entry, |target| crate::experiment::move_on_foot(ped, target));
@@ -661,23 +676,24 @@ pub(crate) fn poll_mission() {
     let Ok(client) = CLIENT.try_lock() else { return };
     let Some(client) = client.as_ref() else { return };
     let mut mission = MISSION.lock().unwrap_or_else(|e| e.into_inner());
-    if mission.host != id { return; }
-
+    if my_id() != id { return; }
     let Some(snapshot) = crate::native::script_threads() else { return };
     if snapshot.unmatched != 0 { return; }
     let mut threads = snapshot.threads.iter().filter(|thread| thread.hash == PROLOGUE_PROGRAM && thread.state != 7);
     let phase = if let Some(thread) = threads.next() {
         mission.missing_once = false;
+        LOCAL_PROLOGUE.store(true, Ordering::Release);
         if threads.next().is_some() { return; }
         let Some(phase) = thread.prologue_phase else { return };
         Some(MissionPhase { program: thread.hash, instance: thread.id, phase })
     } else {
-        if mission.sent_phase.is_some() && !std::mem::replace(&mut mission.missing_once, true) {
+        if local_prologue_active() && !std::mem::replace(&mut mission.missing_once, true) {
             return;
         }
+        LOCAL_PROLOGUE.store(false, Ordering::Release);
         None
     };
-    if phase != mission.sent_phase && client.send_mission(phase).is_ok() {
+    if mission.host == id && phase != mission.sent_phase && client.send_mission(phase).is_ok() {
         mission.sent_phase = phase;
     }
 }
@@ -816,6 +832,7 @@ fn leave() {
     };
     client.stop();
     MY_ID.store(0, Ordering::Release);
+    LOCAL_PROLOGUE.store(false, Ordering::Release);
     crate::world::on_disconnected();
     crate::overlay::set_connection("Story", None);
     crate::overlay::set_peers(&[]);

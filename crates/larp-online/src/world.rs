@@ -30,6 +30,7 @@ struct SyncState {
     last_weather_apply: Option<Instant>,
     last_logged_world: Option<WorldState>,
     clear_weather: bool,
+    mission_pause: bool,
 }
 
 static STATE: Mutex<SyncState> = Mutex::new(SyncState {
@@ -41,6 +42,7 @@ static STATE: Mutex<SyncState> = Mutex::new(SyncState {
     last_weather_apply: None,
     last_logged_world: None,
     clear_weather: false,
+    mission_pause: false,
 });
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -255,8 +257,19 @@ pub fn on_tick(online: bool) {
         return;
     }
 
+    if online && crate::online::local_prologue_active() {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.mission_pause {
+            clear_weather_persist();
+            s.mission_pause = true;
+            log::line("world: paused free-roam clock and weather sync during the native prologue");
+        }
+        return;
+    }
+
     let (pending, mut synced, push_initial, clear_weather) = {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.mission_pause = false;
         let pending = s.pending_local.take();
         let push_initial = online
             && !s.world_received
