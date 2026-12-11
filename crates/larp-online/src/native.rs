@@ -66,6 +66,12 @@ const STUB_BYTES: [u8; 52] = [
 const THREAD_ID_ACCESSOR: u64 = 0x04f6_1f00;
 const THREAD_LOOKUP: u64 = 0x04f6_1f4f;
 const THREAD_TABLE: u64 = 0x098c_1840;
+// MISC::SET_MISSION_FLAG and native 0xDDDB538E4C474272 share this byte.
+const MISSION_FLAG: u64 = 0x098f_84a8;
+const MISSION_FLAG_SETTER: u64 = 0x03e9_5dd0;
+const MISSION_FLAG_GETTER: u64 = 0x03eb_0740;
+const MISSION_FLAG_SETTER_BYTES: [u8; 7] = [0x88, 0x0d, 0xd2, 0x26, 0xa6, 0x05, 0xc3];
+const MISSION_FLAG_GETTER_BYTES: [u8; 7] = [0x8a, 0x05, 0x62, 0x7d, 0xa4, 0x05, 0xc3];
 const SCRIPT_UPDATE: u64 = 0x029d_1780;
 const SCRIPT_UPDATE_SLOT: u64 = 0x0630_82a8;
 const ACTIVE_SCRIPT_VTABLE: u64 = SCRIPT_UPDATE_SLOT - 0x18;
@@ -516,6 +522,21 @@ pub(crate) struct ScriptThreadSnapshot {
     capacity: u32,
     pub(crate) unmatched: usize,
     pub(crate) threads: Vec<ScriptThread>,
+}
+
+/// Reads the title's global mission flag without invoking a script native.
+pub(crate) fn mission_flag() -> Option<bool> {
+    let &base = TITLE.get()?;
+    if read(base + MISSION_FLAG_SETTER) != Some(MISSION_FLAG_SETTER_BYTES)
+        || read(base + MISSION_FLAG_GETTER) != Some(MISSION_FLAG_GETTER_BYTES)
+    {
+        return None;
+    }
+    match read::<1>(base + MISSION_FLAG)? {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
+    }
 }
 
 /// Reads thread identities from a stable registry without binding to any script.

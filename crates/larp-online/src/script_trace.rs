@@ -45,6 +45,7 @@ struct Trace {
     until: Instant,
     live: LiveThreads,
     initialized: bool,
+    mission_flag: Option<bool>,
 }
 
 static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
@@ -68,6 +69,7 @@ pub(crate) fn start(filter: &str) {
         until: now + TRACE_DURATION,
         live: LiveThreads::default(),
         initialized: false,
+        mission_flag: None,
     });
     log::line(&format!("script trace: sampling the game registry, filter={hash:08x?}"));
 }
@@ -84,6 +86,16 @@ pub(crate) fn poll() {
     let Some(sample) = crate::native::script_threads() else { return };
     if sample.unmatched != 0 {
         return;
+    }
+    let flag = crate::native::mission_flag();
+    if !trace.initialized || flag != trace.mission_flag {
+        trace.mission_flag = flag;
+        let value = match flag {
+            Some(true) => "set",
+            Some(false) => "clear",
+            None => "unavailable",
+        };
+        log::line(&format!("script trace: global mission flag {value}"));
     }
     if !trace.initialized {
         trace.initialized = true;
