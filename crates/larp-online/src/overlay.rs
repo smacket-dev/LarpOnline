@@ -99,7 +99,7 @@ pub fn parse_chat_command(input: &str) -> Option<ChatAction> {
                 }
             }
             "help" | "?" => Some(ChatAction::Help),
-            "race" | "mission" => Some(ChatAction::SendChat(trimmed.to_owned())),
+            "race" => Some(ChatAction::SendChat(trimmed.to_owned())),
             "clock" | "time" => {
                 let h: u8 = parts.next()?.parse().ok()?;
                 let m: u8 = parts.next().map_or(Ok(0), str::parse).ok()?;
@@ -392,7 +392,6 @@ fn submit_input() {
         }
         Some(ChatAction::Help) => {
             push_notice("/race status, join, start, leave, or results");
-            push_notice("/mission status, join, start, leave, or result");
             push_notice("/checkpoint here enables updates after a checkpoint resume times out");
             push_notice(
                 "/online /story /servers [PAGE] /join INVITE or NUMBER /clock HH MM /weather NAME",
@@ -1577,7 +1576,6 @@ mod tests {
         assert_eq!(parse_chat_command("/hit 0 25"), None);
         assert_eq!(parse_chat_command("/help"), Some(ChatAction::Help));
         assert_eq!(parse_chat_command("/race join"), Some(ChatAction::SendChat("/race join".into())));
-        assert_eq!(parse_chat_command("/mission join"), Some(ChatAction::SendChat("/mission join".into())));
         assert_eq!(
             parse_chat_command("hello team"),
             Some(ChatAction::SendChat("hello team".into()))

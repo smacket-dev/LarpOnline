@@ -32,7 +32,7 @@ fn main() -> ExitCode {
                     "usage: larp-online-server [--bind ADDR:PORT] [--dir DIR] [--name NAME] [--public]\n\
                      \x20      [--relay TUNNEL_HOST:PORT] [--tunnel-address HOST:PORT] [--password PASS]\n\
                      \x20      [--whitelist A,B,...] [--max-players N] [--no-pvp] [--profiles]\n\
-                     \x20      [--race-course COURSE_FILE] [--mission MISSION_FILE] [--arenas ARENA_FILE]\n\
+                     \x20      [--race-course COURSE_FILE] [--arenas ARENA_FILE]\n\
                      \x20      [--shared-population]"
                 );
                 return ExitCode::SUCCESS;
@@ -62,19 +62,6 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 race_course = Some(PathBuf::from(path));
-            }
-            "--mission" => {
-                let Some(path) = args.next() else {
-                    eprintln!("--mission requires a file path");
-                    return ExitCode::from(2);
-                };
-                match larp_online_net::mission::MissionPlan::load(std::path::Path::new(&path)) {
-                    Ok(plan) => opts.mission_plan = Some(plan),
-                    Err(error) => {
-                        eprintln!("mission file: {error}");
-                        return ExitCode::from(2);
-                    }
-                }
             }
             "--relay" => opts.relay = Some(args.next().unwrap_or_default()),
             "--tunnel-address" | "--public-address" => opts.tunnel_address = Some(args.next().unwrap_or_default()),

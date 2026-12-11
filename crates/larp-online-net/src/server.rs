@@ -21,7 +21,6 @@ use crate::combat::{SHOT_INTERVAL, aimed_target, base_damage_for_weapon};
 use crate::proto::{Control, Datagram, MAX_MANAGED_DOORS, MAX_NAME, MAX_SECRET_ZONES, PROTOCOL, State, WorldState, read_control, write_control};
 use crate::rate_limit::IpRateLimiter;
 use crate::profile;
-use crate::mission::{Mission, MissionPlan};
 use crate::race::{Course, Notice, Race};
 use crate::relay::RelayHandle;
 
@@ -51,7 +50,6 @@ pub struct ServerOptions {
     pub max_conns_per_ip: usize,
     pub profile_directory: Option<std::path::PathBuf>,
     pub race_course: Option<Course>,
-    pub mission_plan: Option<MissionPlan>,
     pub shared_pedestrians: bool,
     pub arenas: Vec<crate::arena::Arena>,
 }
@@ -71,7 +69,6 @@ impl Default for ServerOptions {
             max_conns_per_ip: 4,
             profile_directory: None,
             race_course: None,
-            mission_plan: None,
             shared_pedestrians: false,
             arenas: Vec::new(),
         }
@@ -182,7 +179,6 @@ struct Hub {
     active_by_ip: HashMap<IpAddr, usize>,
     rate_limit: IpRateLimiter,
     race: Option<Race>,
-    mission: Option<Mission>,
     ambient_source: u16,
     last_ambient: Option<(u32, Instant)>,
 }
@@ -193,7 +189,6 @@ impl Hub {
         s.players = 0;
         *status.lock().unwrap() = s;
         let race = opts.race_course.take().map(Race::new);
-        let mission = opts.mission_plan.take().map(Mission::new);
         Self {
             next_id: 0,
             peers: HashMap::new(),
@@ -205,7 +200,6 @@ impl Hub {
             active_by_ip: HashMap::new(),
             rate_limit: IpRateLimiter::new(HANDSHAKE_BURST, HANDSHAKE_REFILL_PER_SEC),
             race,
-            mission,
             ambient_source: 0,
             last_ambient: None,
         }
@@ -555,26 +549,18 @@ pub async fn serve_hub(
 ) {
     let hub = handle.hub;
     let log = Arc::new(log);
-    let activities_enabled = {
-        let hub = hub.lock().unwrap();
-        hub.race.is_some() || hub.mission.is_some()
-    };
+    let race_enabled = hub.lock().unwrap().race.is_some();
     let mut activity = tokio::time::interval(Duration::from_millis(100));
     activity.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let incoming = tokio::select! {
             incoming = endpoint.accept() => incoming,
-            _ = activity.tick(), if activities_enabled => {
+            _ = activity.tick(), if race_enabled => {
                 let mut hub = hub.lock().unwrap();
                 let now = Instant::now();
                 if let Some(race) = hub.race.as_mut() {
                     let notices = race.tick(now);
                     hub.activity_notices("race", notices);
-                }
-                let Hub { mission, peers, .. } = &mut *hub;
-                if let Some(mission) = mission {
-                    let notices = mission.tick(now, |id| peers.get(&id)?.latest_state);
-                    hub.activity_notices("mission", notices);
                 }
                 continue;
             }
@@ -741,12 +727,8 @@ async fn player(
                             let mut hub = hub.lock().unwrap();
                             let Some(peer) = hub.peers.get_mut(&id) else { continue };
                             let now = Instant::now();
-                            let previous = peer.latest_state.map(|(_, received)| received);
                             if !peer.update_state(state, now) {
                                 continue;
-                            }
-                            if let Some(mission) = hub.mission.as_mut() {
-                                mission.observe(id, state, now, previous);
                             }
                             if let Some(race) = hub.race.as_mut() {
                                 let notices = race.movement(id, state, now);
@@ -798,12 +780,6 @@ async fn player(
                                 }], |race| race.command(id, &name, args.trim(), Instant::now()))
                             };
                             hub.activity_notices("race", notices);
-                        } else if verb.eq_ignore_ascii_case("/mission") {
-                            let notices = hub.mission.as_mut().map_or_else(
-                                || vec![Notice::one(id, "This server has no mission configured")],
-                                |mission| mission.command(id, args.trim(), Instant::now()),
-                            );
-                            hub.activity_notices("mission", notices);
                         } else {
                             let frame = Control::Chat { id, name: name.clone(), text };
                             for p in hub.peers.values() {
@@ -872,10 +848,6 @@ async fn player(
         if let Some(race) = hub.race.as_mut() {
             let notices = race.depart(id);
             hub.activity_notices("race", notices);
-        }
-        if let Some(mission) = hub.mission.as_mut() {
-            let notices = mission.depart(id);
-            hub.activity_notices("mission", notices);
         }
         for p in hub.peers.values() {
             p.send_control(Control::Left { id });

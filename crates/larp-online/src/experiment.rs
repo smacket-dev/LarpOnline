@@ -894,7 +894,7 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
             crate::online::send_chat(message);
             continue;
         }
-        if matches!(line.split_whitespace().next(), Some("race" | "mission")) {
+        if line.split_whitespace().next() == Some("race") {
             crate::online::send_chat(&format!("/{line}"));
             continue;
         }

@@ -13,10 +13,10 @@ Press **F1** to toggle the Online HUD and **F2** to switch between story and the
 
 ## Server directory
 
-The hosting guide covers LAN sessions, remote friends, headless servers, relays, street races, cooperative missions, and directory submissions. The directory checks submitted entries with a pinned certificate before listing them. [Hosting guide](docs/HOSTING.md) · [Server list](https://raw.githubusercontent.com/smacket-dev/LarpOnline/server-list/servers.json)
+The hosting guide covers LAN sessions, remote friends, headless servers, relays, street races, and directory submissions. The directory checks submitted entries with a pinned certificate before listing them. [Hosting guide](docs/HOSTING.md) · [Server list](https://raw.githubusercontent.com/smacket-dev/LarpOnline/server-list/servers.json)
 
 ## Playtest status
 
-Two game clients have exchanged movement and chat, rendered each other, shared time and weather, and completed a host-authored cooperative mission. Hosts can also configure street races, event arenas, and optional position checkpoints. Shared vehicle handoff, live race and combat acceptance, and public discovery with a live listed server still need testing. Public servers run with PvP disabled. [Design and test notes](DESIGN.md)
+Two game clients have exchanged movement and chat, rendered each other, and shared time and weather. Hosts can also configure street races, event arenas, and optional position checkpoints. Shared vehicle handoff, live race and combat acceptance, and public discovery with a live listed server still need testing. Public servers run with PvP disabled. [Design and test notes](DESIGN.md)
 
 The repository contains the mod, server, relay, and their source. Players bring their own supported game installation. The project is licensed under [GPL-3.0-or-later](LICENSE).

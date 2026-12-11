@@ -56,13 +56,6 @@ Use the game's normal vehicle controls to approach, enter, and leave vehicles. S
 
 If the host set up event arenas, the game shows the arena name when you enter. Wanted suppression applies inside the arena. On a server with PvP enabled, both players must be inside the same arena for a hit to count.
 
-## Run a cooperative mission
-
-1. Join a server that has a mission configured. Have everyone in your group use `/mission join`. You need at least two players.
-2. Once everyone has joined, one party member enters `/mission start`. The HUD gives you the first objective's name and center coordinates. Ask the host for landmarks and use `/race where` to check your position.
-3. Gather inside the objective area on foot or in vehicles. Everyone must be alive and inside together for three seconds. The next objective appears automatically. Use `/mission status` to show the current objective again.
-4. Finish all objectives within 15 minutes. If anyone leaves the party or disconnects, the run ends. Use `/mission result` to see the last outcome and `/mission join` to start forming a new party.
-
 ## Send commands from PowerShell
 
 If F3 or F4 reports that Larp needs overlay input capture, leave the game running and open PowerShell in the extracted playtest ZIP folder. Set `$mods` to the directory containing your installed DLL. The Online HUD and `larp_online.log` show the replies. Run one command at a time and wait for its reply before sending the next one.
@@ -74,7 +67,7 @@ $mods = 'C:\Games\Larp\mods'
 .\tools\send-larp-online-command.ps1 -ModDirectory $mods -Command 'chat Meet at the pier'
 ```
 
-Use the same helper for `online`, `story`, `join INVITE`, `servers PAGE`, `clock 17 45`, `weather rain`, `race join`, and `mission join`. It queues the command beside the DLL using `larp_online.cmd`. For an isolated test profile, use the mod directory printed by the isolated launcher.
+Use the same helper for `online`, `story`, `join INVITE`, `servers PAGE`, `clock 17 45`, `weather rain`, and `race join`. It queues the command beside the DLL using `larp_online.cmd`. For an isolated test profile, use the mod directory printed by the isolated launcher.
 
 ## Story saves and optional regions
 

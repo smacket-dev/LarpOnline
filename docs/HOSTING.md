@@ -87,7 +87,6 @@ If you already have an external UDP tunnel, configure it to forward to the game 
 | `--no-pvp` | Disables player damage. Include this for the public directory. |
 | `--profiles` | Enables private online position checkpoints in the `profiles` subfolder of the server data directory. |
 | `--race-course FILE` | Loads a street race course from a text file at startup. |
-| `--mission FILE` | Loads a cooperative mission with ordered rally areas. |
 | `--arenas FILE` | Loads event bounds, suppresses wanted-level changes inside them, and limits enabled PvP to players sharing an arena. |
 | `--shared-population` | Enables experimental replication of nearby pedestrians and traffic cars from one connected player. |
 | `status` and `list` | Show server state or connected players in the foreground console. |
@@ -142,22 +141,6 @@ Each game also runs its local population. Traffic replicas share the car's movem
 
 3. Restart the server with `--race-course .\course.txt` in PowerShell or `--race-course ./course.txt` on Linux. Keep your existing server arguments. Share the start location and route landmarks with drivers so they can find the course in game.
 4. Have at least two players join with separate cars and follow the [racing instructions](PLAYING.md#race-with-friends). The server keeps the most recent standings until it restarts or another race finishes.
-
-### Create a cooperative mission
-
-1. Choose two or more locations the whole party can reach. At each location use `/race where` at opposite corners to record the coordinates. Allow enough height for stairs, uneven terrain, or vehicles. Give each location a recognizable name.
-2. Save a UTF-8 file called `mission.txt`. Put the mission title on the first line and write an objective on each following line. This example shows the file format. Replace the coordinates with your own.
-
-   ```text
-   Harbor patrol
-   Rally at the pier | 450 260 -2 490 290 12
-   Regroup by the warehouse | 510 300 -2 540 335 12
-   ```
-
-   The six numbers are `min_x min_y min_z max_x max_y max_z`. Each minimum must be below its corresponding maximum. The file supports 2 to 24 objectives. Names can use up to 48 UTF-8 bytes. Lines starting with `#` are comments.
-
-3. Restart the server with `--mission .\mission.txt` in PowerShell or `--mission ./mission.txt` on Linux. Share landmarks for the objectives with players.
-4. Have at least two players follow the [player mission instructions](PLAYING.md#run-a-cooperative-mission). One party runs the course at a time. All members must gather inside each objective together for three seconds, in the order listed in the file. The server keeps the last result until another run ends or the server restarts.
 
 ### Run unattended on Linux with systemd
 

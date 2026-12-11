@@ -130,7 +130,7 @@ fn on_event(e: Event, has_profile_key: bool) {
         }
         Event::Chat { id, name, text } => {
             log::line(&format!("chat: {name:?} (player {id}): {text:?}"));
-            if id == 0 && matches!(name.as_str(), "race" | "mission") {
+            if id == 0 && name == "race" {
                 crate::overlay::push_notice(&text);
             } else {
                 crate::overlay::push_chat(&name, id, &text);

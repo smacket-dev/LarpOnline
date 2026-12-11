@@ -125,12 +125,6 @@ Set up three zones using the [hosting guide](docs/HOSTING.md#create-a-street-rac
 
 Have one driver visit the finish before the middle checkpoint. Confirm that the HUD still points to the middle checkpoint. Have that driver visit the middle checkpoint and then finish. Have the second driver withdraw with `/race leave`. Confirm `/race results` reports one timed finish and one DNF.
 
-## Verify a cooperative mission
-
-Configure two rally areas using the [hosting guide](docs/HOSTING.md#create-a-cooperative-mission). Have two players join the mission and start it. Leave one player outside the first area for at least three seconds and confirm that the objective stays active. Move both players inside and confirm that the HUD gives both players the second objective after three seconds. Finish the second rally and check `/mission result`. Start another run, have one player disconnect, and confirm the other receives a failure notice and can form a new party.
-
-For a local smoke test with one game, start the bundled bot with `--chat-stdin --at X Y Z`. It walks in a five-meter circle around the coordinates you supply. Wait for its `Connected` message before typing `/mission join`, then join and start from the game. Use overlapping objective areas for the smoke test so the bot's circle fits inside both while the game can move from the first area to the second.
-
 ## Verify a server-controlled door
 
 Use matching client and server builds and a known movable door from the [hosting guide](docs/HOSTING.md#move-a-door). Have two players check the local door state. Open it from the server console, including a run where one player approaches the area after the command. Close it and verify both games. Open it again, then return to Story. Check the original local state after the movement settles. Repeat with a player who joins after the console command and a player who disconnects away from the door.

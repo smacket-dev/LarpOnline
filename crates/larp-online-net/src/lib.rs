@@ -9,7 +9,6 @@ pub mod combat;
 pub mod directory;
 pub mod profile;
 pub mod race;
-pub mod mission;
 pub mod proto;
 pub mod relay;
 pub mod server;
