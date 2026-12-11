@@ -50,6 +50,17 @@ Find each client's `larp_online.ini`, `larp_online.log`, and command file in `ta
 
 The one-PC protocol 8 test used `-Console series-s -CardBudgetMB 4096` for the guest. Both clients exchanged chat and free-roam positions and spawned each other's characters when they came within range. The guest applied the host's clock and weather, then left and restored its story position. It was closed when system commit headroom reached roughly 1.6 GiB. Use two PCs for longer checks.
 
+## Verify native prologue phase reporting
+
+Use the matching protocol 18 client and server from the development package. Start a private server and use separate test profiles for host and guest. Leave `profile_key` empty for this test so a previous free-roam checkpoint cannot affect the starting location.
+
+1. Configure both clients with the server address and fingerprint. Set `mode = online` so they can connect before entering Story. Start the host first and wait for `online: connected as player` in its log, then start the guest.
+2. Select **New Game** on the host and reach the first playable section of the built-in prologue. In both logs, check for `program=0xb5ddd565`, the same host `instance` and `phase`, and `aligned guests=[]` while the guest is outside that phase.
+3. Start **New Game** in the guest window and reach the host's phase by playing the original objectives. The `aligned guests` list should add the guest's player number. Repeat at the next phase and verify that the roster clears until the guest reaches it.
+4. Close the guest while aligned. The host should log an empty roster. In a separate run, close the host while aligned and check that the guest receives a new host assignment with no active mission. Save both logs.
+
+This check covers phase reporting in independently running games. Playable shared roles and automatic checkpoint progression require their own in-game tests.
+
 ## Verify remote character models
 
 Use matching client and server builds. Join from two games with different character models and meet in the same streamed area. The remote character may first appear with the local model while its own asset loads. Check that it changes to the other player's model without requiring a rejoin. Move out of range, return, and then disconnect. Confirm that the remote character disappears when out of range or disconnected and returns when snapshots resume.
