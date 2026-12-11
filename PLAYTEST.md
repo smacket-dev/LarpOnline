@@ -107,6 +107,8 @@ Keep `larp_online.log` from both PCs and note what each player saw. The mod star
 
 Use `/servers` and then `/join NUMBER` to join from the public directory. Use `/servers 2` to see the next page. The connection pins the fingerprint in the selected entry. Set `servers` in `larp_online.ini` to a local JSON file or custom HTTPS feed to use a different directory. Forks can override the default HTTPS feed with `LARP_ONLINE_DIRECTORY_URL` at build time. Private joins by address or invite work without the directory.
 
+On a build with overlay input capture, also try **Shift+F2**. Check that **Up** and **Down** move the highlight, **Enter** joins the selected server, and **Esc** restores game input. Use a local list with six or more entries to check scrolling. Repeat with an empty list and an unavailable source. Confirm that leaving the game window releases input capture.
+
 Each entry needs a `name`, a relay or tunnel `address` in `hostname:port` form, and a 64-digit `fingerprint`. Optional fields are `region`, `max_players`, and `rules`. Private LAN sessions can use the direct address and fingerprint above without setting `servers`.
 
 ## Verify a private position checkpoint

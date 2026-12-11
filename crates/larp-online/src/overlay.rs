@@ -4,15 +4,15 @@
 //! premultiplied 32-bit ARGB bitmap so it never hooks or interferes with the
 //! game's D3D12/FSR/DLSS swapchain. Input uses a lightweight `GWLP_WNDPROC`
 //! subclass on the game window. F1 toggles the HUD, F2 switches Online/Story,
-//! F3 opens chat, and F4 opens chat with a slash ready for a command.
+//! F3 opens chat, F4 opens a command, and Shift+F2 opens the Online menu.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_online_net::browser::InviteCode;
+use larp_online_net::browser::{BrowserEntry, InviteCode};
 use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -26,7 +26,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F24, VK_RETURN,
+    GetKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F24,
+    VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW,
@@ -34,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG,
     PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_TIMER,
+    UpdateLayeredWindow, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_NCDESTROY, WM_TIMER,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -43,6 +44,7 @@ use windows_sys::core::BOOL;
 use crate::log;
 
 const WM_LARP_REPAINT: u32 = WM_APP + 1;
+const WM_LARP_OPEN_MENU: u32 = WM_APP + 2;
 const TIMER_TICK: usize = 1;
 const MAX_FEED: usize = 10;
 const SERVER_PAGE_SIZE: usize = 5;
@@ -185,6 +187,138 @@ static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static LAST_MODE_TOGGLE: Mutex<Option<Instant>> = Mutex::new(None);
 static LISTED_INVITES: Mutex<Vec<(usize, InviteCode)>> = Mutex::new(Vec::new());
 static SERVER_LIST_REFRESH: Mutex<()> = Mutex::new(());
+static MENU: Mutex<Option<OnlineMenu>> = Mutex::new(None);
+static MENU_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+enum DirectoryView {
+    Loading,
+    Ready(Arc<[BrowserEntry]>),
+    Unavailable,
+}
+
+#[derive(Clone)]
+struct OnlineMenu {
+    selected: usize,
+    request: u64,
+    directory: DirectoryView,
+}
+
+impl OnlineMenu {
+    fn entries(&self) -> &[BrowserEntry] {
+        match &self.directory {
+            DirectoryView::Ready(entries) => entries,
+            _ => &[],
+        }
+    }
+
+    fn move_selection(&mut self, offset: isize) {
+        self.selected = self.selected.saturating_add_signed(offset).min(self.entries().len() + 1);
+    }
+}
+
+fn menu_open() -> bool {
+    MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn redraw_menu() {
+    DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+fn refresh_menu() {
+    let Some(dir) = MOD_DIR.get() else { return };
+    let request = MENU_REQUEST.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut menu = MENU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = menu.as_mut() else { return };
+        menu.selected = menu.selected.min(1);
+        menu.request = request;
+        menu.directory = DirectoryView::Loading;
+    }
+    redraw_menu();
+    std::thread::spawn(move || {
+        let result = match load_directory(dir) {
+            Ok(entries) => DirectoryView::Ready(entries.into()),
+            Err(error) => {
+                log::line(&format!("menu: server directory unavailable: {error}"));
+                DirectoryView::Unavailable
+            }
+        };
+        if let Some(menu) = MENU.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && menu.request == request
+        {
+            menu.directory = result;
+            redraw_menu();
+        }
+    });
+}
+
+fn open_menu() {
+    if CHAT_OPEN.load(Ordering::Acquire) || menu_open() {
+        return;
+    }
+    let Some(capture) = host_input_capture() else {
+        push_notice("The Online menu needs a Larp build with overlay input capture.");
+        return;
+    };
+    VISIBLE.store(true, Ordering::Release);
+    // SAFETY: this is the host's published capture export.
+    unsafe { capture(1) };
+    *MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(OnlineMenu {
+        selected: 0,
+        request: 0,
+        directory: DirectoryView::Loading,
+    });
+    log::line("menu: open");
+    refresh_menu();
+}
+
+pub(crate) fn request_menu() {
+    let hwnd = GAME_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: the game-window subclass handles this message on the input thread.
+        unsafe { PostMessageW(hwnd as HWND, WM_LARP_OPEN_MENU, 0, 0) };
+    }
+}
+
+fn close_menu(reason: &str) {
+    if MENU.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+        if let Some(capture) = host_input_capture() {
+            // SAFETY: this is the host's published capture export.
+            unsafe { capture(0) };
+        }
+        log::line(&format!("menu: closed ({reason})"));
+        redraw_menu();
+    }
+}
+
+fn confirm_menu() {
+    let (selected, target) = {
+        let menu = MENU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = menu.as_ref() else { return };
+        let target = menu.selected.checked_sub(2).and_then(|index| menu.entries().get(index))
+            .map(|entry| InviteCode {
+                server: entry.address.clone(),
+                fingerprint: Some(entry.fingerprint.clone()),
+                password: None,
+            }.encode());
+        (menu.selected, target)
+    };
+    let Some(dir) = MOD_DIR.get() else { return };
+    match (selected, target) {
+        (0, _) => {
+            close_menu("mode selected");
+            std::thread::spawn(move || crate::online::toggle_mode(dir));
+        }
+        (1, _) => refresh_menu(),
+        (_, Some(invite)) => {
+            close_menu("server selected");
+            std::thread::spawn(move || crate::online::join_target(dir, &invite));
+        }
+        _ => {}
+    }
+}
 
 fn with_hud(f: impl FnOnce(&mut HudState)) {
     let mut g = HUD.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,7 +370,7 @@ pub fn set_world_status(hour: u8, minute: u8, weather: &str) {
 }
 
 pub fn game_focused_and_no_chat() -> bool {
-    if CHAT_OPEN.load(Ordering::Acquire) {
+    if CHAT_OPEN.load(Ordering::Acquire) || menu_open() {
         return false;
     }
     let game = GAME_HWND.load(Ordering::Acquire) as HWND;
@@ -432,25 +566,7 @@ pub(crate) fn query_servers_list(dir: &std::path::Path, page: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    let settings = match crate::config::load(dir) {
-        Ok(s) => s,
-        Err(e) => {
-            push_notice(&format!("Config error: {e}"));
-            return;
-        }
-    };
-    let source = settings.servers_source.unwrap_or_else(|| {
-        option_env!("LARP_ONLINE_DIRECTORY_URL").unwrap_or(DEFAULT_DIRECTORY_URL).to_owned()
-    });
-    let list_path = {
-        let p = std::path::Path::new(&source);
-        if p.is_relative() && !source.contains("://") {
-            dir.join(p).to_string_lossy().into_owned()
-        } else {
-            source
-        }
-    };
-    match larp_online_net::browser::load_server_list(&list_path) {
+    match load_directory(dir) {
         Ok(entries) if entries.is_empty() => push_notice("Server list is empty"),
         Ok(entries) => {
             let page_count = entries.len().div_ceil(SERVER_PAGE_SIZE);
@@ -499,6 +615,19 @@ pub(crate) fn query_servers_list(dir: &std::path::Path, page: usize) {
             log::line(&format!("browser: {e}"));
             push_notice(&format!("Servers error: {e}"));
         }
+    }
+}
+
+fn load_directory(dir: &std::path::Path) -> Result<Vec<BrowserEntry>, String> {
+    let settings = crate::config::load(dir).map_err(|error| format!("Config error: {error}"))?;
+    let source = settings.servers_source.unwrap_or_else(|| {
+        option_env!("LARP_ONLINE_DIRECTORY_URL").unwrap_or(DEFAULT_DIRECTORY_URL).to_owned()
+    });
+    let path = std::path::Path::new(&source);
+    if path.is_relative() && !source.contains("://") {
+        larp_online_net::browser::load_server_list(&dir.join(path).to_string_lossy())
+    } else {
+        larp_online_net::browser::load_server_list(&source)
     }
 }
 
@@ -604,7 +733,34 @@ unsafe extern "system" fn game_subclass_proc(
         }
     };
 
+    if msg == WM_LARP_OPEN_MENU {
+        if game_focused_and_no_chat() {
+            open_menu();
+        }
+        return 0;
+    }
     let chat_open = CHAT_OPEN.load(Ordering::Acquire);
+    let menu_active = menu_open();
+    if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
+        close_menu("game window lost focus");
+    }
+    if menu_active && matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_CHAR) {
+        if msg == WM_KEYDOWN {
+            let repeated = (lparam & (1 << 30)) != 0;
+            match wparam as u16 {
+                VK_ESCAPE if !repeated => close_menu("back"),
+                VK_RETURN if !repeated => confirm_menu(),
+                VK_UP | VK_DOWN => {
+                    if let Some(menu) = MENU.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        menu.move_selection(if wparam as u16 == VK_UP { -1 } else { 1 });
+                    }
+                    redraw_menu();
+                }
+                _ => {}
+            }
+        }
+        return 0;
+    }
     if chat_open {
         if msg == WM_CHAR {
             if let Some(ch) = char::from_u32(wparam as u32) {
@@ -630,6 +786,11 @@ unsafe extern "system" fn game_subclass_proc(
             wake_ui();
         }
         KeyAction::ToggleMode => {
+            // SAFETY: GetKeyState reads the modifier state for this thread's input message.
+            if unsafe { GetKeyState(VK_SHIFT.into()) } < 0 {
+                open_menu();
+                return 0;
+            }
             let allow = {
                 let mut last = LAST_MODE_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
                 let due = last.is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
@@ -699,6 +860,7 @@ struct Surface {
     allocation_error_reported: bool,
     presentation_error_reported: bool,
     presented_once: bool,
+    menu_presented: bool,
 }
 
 impl Surface {
@@ -719,6 +881,7 @@ impl Surface {
                 allocation_error_reported: false,
                 presentation_error_reported: false,
                 presented_once: false,
+                menu_presented: false,
             }
         }
     }
@@ -1132,6 +1295,58 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn draw_online_menu(surface: &mut Surface, w: i32, h: i32, menu: &OnlineMenu, connection: &str) {
+    let panel_w = (w * 2 / 5).clamp(280, 520).min(w - 32);
+    let left = (w / 20).max(16);
+    let top = (h / 8).max(12);
+    let row_h = ((h - top - 102) / 8).clamp(17, 37);
+    let entries = menu.entries();
+    let capacity = ((h - top - 93) / row_h - 2).clamp(1, 5) as usize;
+    let first = menu.selected.saturating_sub(2) / capacity * capacity;
+    let shown = entries.get(first..).unwrap_or(&[]).iter().take(capacity);
+    let status_y = top + 55;
+    let panel_h = 90 + row_h * (2 + shown.len() as i32);
+    let text_columns = ((panel_w - 24) / 8) as usize;
+
+    surface.fill_rect(0, 0, w, h, 0x8a19_0d20);
+    surface.fill_rect(left, top, panel_w, panel_h, 0xe428_192e);
+    surface.fill_rect(left, top, panel_w, 2, 0xfffd_74af);
+    surface.draw_text(left + 12, top + 10, "ONLINE", 0xfff7fc, true);
+    surface.draw_text(left + 12, top + 32, &ellipsize(connection, text_columns), 0xd5a2d4, false);
+
+    let mode = if connection == "Story" { "Join configured server" } else { "Return to Story" };
+    let directory = match &menu.directory {
+        DirectoryView::Loading => "Loading servers…",
+        DirectoryView::Ready(entries) if entries.is_empty() => "Refresh directory · no servers listed",
+        DirectoryView::Ready(_) => "Refresh directory",
+        DirectoryView::Unavailable => "Refresh directory · unavailable",
+    };
+    let rows = [(0, mode.to_owned()), (1, directory.to_owned())].into_iter().chain(
+        shown.enumerate().map(|(index, entry)| {
+            let label = if entry.region.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{}   ·   {}", entry.name, entry.region)
+            };
+            (first + index + 2, label)
+        }),
+    );
+    let text_offset = (row_h - 15) / 2;
+    let mut y = status_y;
+    for (index, label) in rows {
+        let selected = index == menu.selected;
+        if selected {
+            surface.fill_rect(left, y, panel_w, row_h, 0xfff6_dfef);
+        }
+        surface.draw_text(
+            left + 12, y + text_offset, &ellipsize(&label, text_columns),
+            if selected { 0x2b202d } else { 0xfff7fc }, selected,
+        );
+        y += row_h;
+    }
+    surface.draw_text(left + 12, y + 9, "↑ ↓  Move     Enter  Select     Esc  Back", 0xf1e1ef, false);
+}
+
 fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(game_hwnd, &mut rc) } == 0 {
@@ -1180,7 +1395,11 @@ fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
         })
     };
 
-    if let Some((conn, detail, hh, mm, weather, hp, max_hp, weapon, peers, feed, input)) = snapshot
+    let menu = MENU.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(menu) = menu.as_ref() {
+        let connection = snapshot.as_ref().map_or("Story", |state| state.0.as_str());
+        draw_online_menu(surface, w, h, menu, connection);
+    } else if let Some((conn, detail, hh, mm, weather, hp, max_hp, weapon, peers, feed, input)) = snapshot
     {
         let chat_open = CHAT_OPEN.load(Ordering::Acquire);
         let shown: Vec<&FeedLine> = feed
@@ -1257,7 +1476,7 @@ fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
             surface.draw_text(
                 status.x + 14,
                 y,
-                "F1 HUD ? F2 MODE ? F3 CHAT ? F4 CMD",
+                "Shift+F2 Menu · F2 Mode · F3 Chat",
                 0x87919e,
                 false,
             );
@@ -1374,6 +1593,10 @@ fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
             return;
         }
         surface.presentation_error_reported = false;
+        if menu.is_some() && !surface.menu_presented {
+            log::line("menu: frame presented");
+        }
+        surface.menu_presented = menu.is_some();
         if !surface.presented_once {
             log::line(&format!(
                 "overlay: first frame presented ({w}x{h}, client offset {},{})",
@@ -1445,7 +1668,7 @@ fn ui_thread() {
         return;
     }
     OVERLAY_HWND.store(hwnd as isize, Ordering::Release);
-    log::line("overlay: ready (F1 HUD, F2 mode, F3 chat, F4 command)");
+    log::line("overlay: ready (F1 HUD, F2 mode, Shift+F2 menu, F3 chat, F4 command)");
     unsafe { SetTimer(hwnd, TIMER_TICK, 50, None) };
 
     let mut surface = Surface::new();
@@ -1514,6 +1737,28 @@ mod tests {
             assert_eq!(key_action(WM_KEYUP, key, true, false), KeyAction::Consume);
             assert_eq!(key_action(WM_KEYDOWN, key, false, true), KeyAction::Consume);
         }
+    }
+
+    #[test]
+    fn online_menu_navigation_stays_within_available_rows() {
+        let mut menu = OnlineMenu { selected: 0, request: 1, directory: DirectoryView::Loading };
+        menu.move_selection(-1);
+        assert_eq!(menu.selected, 0);
+        menu.move_selection(4);
+        assert_eq!(menu.selected, 1);
+
+        menu.directory = DirectoryView::Ready(vec![BrowserEntry {
+            name: "West Pier".into(),
+            region: "NA".into(),
+            address: "relay.example.invalid:7789".into(),
+            fingerprint: "a".repeat(64),
+            max_players: 8,
+            rules: String::new(),
+        }].into());
+        menu.move_selection(4);
+        assert_eq!(menu.selected, 2);
+        menu.move_selection(-1);
+        assert_eq!(menu.selected, 1);
     }
 
     #[test]

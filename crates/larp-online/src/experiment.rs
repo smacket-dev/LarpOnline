@@ -913,6 +913,10 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
             continue;
         }
         match line {
+            "menu" => {
+                crate::overlay::request_menu();
+                continue;
+            }
             "online" => {
                 crate::online::go_online(crate::config::load(&dir));
                 continue;

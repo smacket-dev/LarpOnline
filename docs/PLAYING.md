@@ -24,7 +24,9 @@ Wait for the connected notice. If the connection fails, check the address, port 
 
 ## Browse public servers
 
-Press **F4** on a Larp build with overlay input capture, or use the PowerShell helper below. Run `/servers`, choose the number shown beside a server, then run `/join NUMBER`. For a longer list, use `/servers PAGE` to select a different page and use a number from that page. The directory pins the certificate for the chosen server. An empty list means the directory has no eligible entries at that refresh. Private sessions still work by address or invite.
+Press **Shift+F2** on a Larp build with overlay input capture to open the Online menu. Use **Up** and **Down** to select a server, **Enter** to join, or **Esc** to close the menu. The menu also has an option to refresh the directory and to join your configured server or return to Story.
+
+You can also use **F4** or the PowerShell helper below. Run `/servers`, choose the number shown beside a server, then run `/join NUMBER`. Use `/servers PAGE` to change pages. Both ways of joining pin the certificate for the chosen server. An empty list means the directory has no eligible entries at that refresh. Private sessions still work by address or invite.
 
 To browse a custom directory, set `servers` in `larp_online.ini` to its HTTPS URL or a local JSON path. Relative paths start beside the DLL. Remove the setting to use the default feed again.
 
@@ -33,6 +35,7 @@ To browse a custom directory, set `servers` in `larp_online.ini` to its HTTPS UR
 | Input | Action |
 |---|---|
 | **F2** | Join the configured server or return to story |
+| **Shift+F2** | Open the Online menu and browse servers |
 | **F1** | Show or hide the Online HUD |
 | **F3** | Open chat. Type a message and press **Enter**. |
 | **F4** | Open commands. Press **Escape** to dismiss the bar. |
@@ -68,6 +71,8 @@ $mods = 'C:\Games\Larp\mods'
 ```
 
 Use the same helper for `online`, `story`, `join INVITE`, `servers PAGE`, `clock 17 45`, `weather rain`, and `race join`. It queues the command beside the DLL using `larp_online.cmd`. For an isolated test profile, use the mod directory printed by the isolated launcher.
+
+The `menu` command also opens the Online menu while Larp is in the foreground on a build with overlay input capture.
 
 ## Story saves and optional regions
 
