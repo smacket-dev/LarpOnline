@@ -44,34 +44,40 @@ pub(crate) fn active_player() -> Option<&'static (u64, Player)> {
 /// Runs on the game thread, once per in-world update.
 unsafe extern "system" fn hooked(state: *mut c_void) -> u64 {
     TICKS.fetch_add(1, Ordering::Relaxed);
-    if let Some((base, player)) = PLAYER.get()
-        && let Some((position, ped, _)) = crate::player::position(*base, player)
-    {
-        let veh = crate::vehicle::local_vehicle(*base, player, ped);
-        let online = crate::online::is_online_fast();
-        if online {
-            crate::online::remember_story_position(position);
-        }
-        let heading = crate::player::heading(ped).unwrap_or(0.0);
-        let model = crate::experiment::ped_model_token(ped).and_then(crate::experiment::ped_asset_hash);
-        let peers = crate::online::peer_positions().unwrap_or_default();
-        let (weapon, health, combat_flags) = crate::combat::on_tick(ped, position, heading, &peers, online);
-        crate::world::on_tick(online);
-        crate::native::tick_server_doors();
-        crate::arena::on_tick(*base, player, ped, position, online && crate::online::my_id() != 0);
-        crate::secrets::on_tick(position, online);
-        crate::experiment::on_tick(ped);
-        crate::puppet::on_tick(*base, player, ped, position);
-        if !crate::online::restore_story_position(ped, position) && !crate::online::resume_profile(ped, position) {
-            crate::online::publish(larp_online_net::proto::LocalState {
-                position, heading, model, weapon, health, combat_flags, vehicle: veh,
-                save_checkpoint: online && veh.is_none() && crate::vehicle::confirmed_on_foot(ped),
-                ambient: online.then(crate::puppet::local_ambient).flatten(),
-            });
+    if let Some((base, player)) = PLAYER.get() {
+        let position = crate::player::position(*base, player);
+        crate::transition::on_tick(*base, position.map(|(_, ped, _)| ped));
+        if let Some((position, ped, _)) = position {
+            update_player(*base, player, ped, position);
         }
     }
     let original: Update = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
     unsafe { original(state) }
+}
+
+fn update_player(base: u64, player: &Player, ped: u64, position: [f32; 3]) {
+    let veh = crate::vehicle::local_vehicle(base, player, ped);
+    let online = crate::online::is_online_fast();
+    if online {
+        crate::online::remember_story_position(position);
+    }
+    let heading = crate::player::heading(ped).unwrap_or(0.0);
+    let model = crate::experiment::ped_model_token(ped).and_then(crate::experiment::ped_asset_hash);
+    let peers = crate::online::peer_positions().unwrap_or_default();
+    let (weapon, health, combat_flags) = crate::combat::on_tick(ped, position, heading, &peers, online);
+    crate::world::on_tick(online);
+    crate::native::tick_server_doors();
+    crate::arena::on_tick(base, player, ped, position, online && crate::online::my_id() != 0);
+    crate::secrets::on_tick(position, online);
+    crate::experiment::on_tick(ped);
+    crate::puppet::on_tick(base, player, ped, position);
+    if !crate::online::restore_story_position(ped, position) && !crate::online::resume_profile(ped, position) {
+        crate::online::publish(larp_online_net::proto::LocalState {
+            position, heading, model, weapon, health, combat_flags, vehicle: veh,
+            save_checkpoint: online && veh.is_none() && crate::vehicle::confirmed_on_foot(ped),
+            ambient: online.then(crate::puppet::local_ambient).flatten(),
+        });
+    }
 }
 
 /// Calls counted so far (for the rate log).

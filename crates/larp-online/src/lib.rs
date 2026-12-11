@@ -23,6 +23,7 @@ pub mod online;
 pub mod experiment;
 pub mod log;
 mod native;
+mod transition;
 mod arena;
 pub mod overlay;
 pub mod pe;

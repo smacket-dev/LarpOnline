@@ -913,6 +913,10 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
             continue;
         }
         match line {
+            "switch-trace" => {
+                crate::transition::start(base);
+                continue;
+            }
             "menu" => {
                 crate::overlay::request_menu();
                 continue;
