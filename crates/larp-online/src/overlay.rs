@@ -267,6 +267,7 @@ fn open_menu(pad_hints: bool) {
         return;
     };
     VISIBLE.store(true, Ordering::Release);
+    *PAD_NAVIGATION.lock().unwrap_or_else(|error| error.into_inner()) = Default::default();
     // SAFETY: this is the host's published capture export.
     unsafe { capture(1) };
     *MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(OnlineMenu {
@@ -288,13 +289,13 @@ pub(crate) fn request_menu() {
 }
 
 fn register_pause_hint() {
-    type Register = unsafe extern "system" fn(extern "system" fn(i32) -> i32);
+    type Register = unsafe extern "system" fn(extern "system" fn(i32) -> i32, extern "system" fn(u32));
     // SAFETY: the host export registers a process-lifetime handler for its pause hint.
     let registered = unsafe {
         let host = GetModuleHandleW(std::ptr::null());
-        GetProcAddress(host, c"LarpRegisterOnlinePauseHintV1".as_ptr().cast()).map(|entry| {
+        GetProcAddress(host, c"LarpRegisterOnlinePauseHintV2".as_ptr().cast()).map(|entry| {
             let register: Register = std::mem::transmute(entry);
-            register(open_from_pause_hint);
+            register(open_from_pause_hint, on_host_pad);
         })
     };
     if registered.is_some() {
@@ -314,7 +315,7 @@ extern "system" fn open_from_pause_hint(pad: i32) -> i32 {
     unsafe { PostMessageW(game, WM_LARP_OPEN_MENU, if pad != 0 { 1 } else { 2 }, 0) }
 }
 
-pub(crate) fn pad_menu_focus() -> bool {
+fn pad_menu_focus() -> bool {
     let game = GAME_HWND.load(Ordering::Acquire) as HWND;
     if game.is_null() || unsafe { GetForegroundWindow() } != game
         || CHAT_OPEN.load(Ordering::Acquire)
@@ -324,9 +325,14 @@ pub(crate) fn pad_menu_focus() -> bool {
     menu_open()
 }
 
-pub(crate) fn send_pad_action(action: PadAction) {
-    let game = GAME_HWND.load(Ordering::Acquire);
-    if game != 0 {
+static PAD_NAVIGATION: std::sync::LazyLock<Mutex<crate::menu_pad::Navigation>> =
+    std::sync::LazyLock::new(|| Mutex::new(Default::default()));
+
+extern "system" fn on_host_pad(buttons: u32) {
+    if !pad_menu_focus() { return; }
+    let action = PAD_NAVIGATION.lock().unwrap_or_else(|error| error.into_inner()).update(buttons, Instant::now());
+    if let Some(action) = action {
+        let game = GAME_HWND.load(Ordering::Acquire);
         // SAFETY: only the game window's subclass consumes these mod messages.
         unsafe { PostMessageW(game as HWND, WM_LARP_PAD_MENU, action as usize, 0) };
     }
@@ -400,12 +406,6 @@ pub fn init(dir: PathBuf) {
         .name("larp-online overlay".into())
         .spawn(ui_thread)
         .ok();
-    if host_input_capture().is_some() {
-        std::thread::Builder::new()
-            .name("larp-online controller".into())
-            .spawn(crate::menu_pad::poll)
-            .ok();
-    }
 }
 
 pub fn set_connection(status: &str, detail: Option<&str>) {

@@ -2,7 +2,7 @@
 
 The Windows mod registers its **LARP ONLINE** pause hint with Larp. The host draws it beside **LARP SETTINGS** and handles the opening press only while the pause hint is visible.
 
-Use a Larp host build with the `LarpRegisterOnlinePauseHintV1` and `LarpSetOverlayInputCapture` exports. Install the mod, pause the game, and press **O** or click the right stick when that control appears in the hint. Older host builds can still join using the configured server or the [command helper](PLAYING.md#send-commands-from-powershell).
+Use a Larp host build with the `LarpRegisterOnlinePauseHintV2` and `LarpSetOverlayInputCapture` exports. Install the mod, pause the game, and press **O** or click the right stick when that control appears in the hint. The Online menu uses the same controller input Larp reads for its own menus. Older host builds can still join using the configured server or the [command helper](PLAYING.md#send-commands-from-powershell).
 
 ## Build the compatible host from source
 

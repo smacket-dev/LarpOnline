@@ -109,7 +109,7 @@ Use `/servers` and then `/join NUMBER` to join from the public directory. Use `/
 
 On a build with the Online pause hint, pause the game and press **O** when the **LARP ONLINE** keyboard hint appears. Check that **Up** and **Down** move the highlight, **Enter** joins the selected server, and **Esc** returns to the pause menu. Use a local list with nine or more entries to check scrolling. Repeat with an empty list and an unavailable source. Confirm that leaving the game window releases input capture and that **O** outside the pause screen does not open Online.
 
-With an Xbox or XInput-compatible controller, pause the game and click the **right stick** when the controller hint appears. The opening press should leave the first row selected. Try the D-pad and left stick. Hold a direction to scroll, use **B** to return to the pause screen, then open it again and use **A** to join. Confirm that **LARP SETTINGS** still works and the Online hint stays hidden on the map and over other overlays.
+With a controller supported by Larp, pause the game and click the **right stick** when the controller hint appears. The opening press should leave the first row selected. Try the D-pad and left stick. Hold a direction to scroll, use the bottom face button (**A** on Xbox) to select and the right face button (**B** on Xbox) to return to the pause screen. Confirm that **LARP SETTINGS** still works and the Online hint stays hidden on the map and over other overlays.
 
 Each entry needs a `name`, a relay or tunnel `address` in `hostname:port` form, and a 64-digit `fingerprint`. Optional fields are `region`, `max_players`, and `rules`. Private LAN sessions can use the direct address and fingerprint above without setting `servers`.
 

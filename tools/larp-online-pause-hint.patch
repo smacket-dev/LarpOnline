@@ -4,13 +4,13 @@
          println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
          println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
          println!("cargo:rustc-link-arg-bins=/EXPORT:LarpSetOverlayInputCapture");
-+        println!("cargo:rustc-link-arg-bins=/EXPORT:LarpRegisterOnlinePauseHintV1");
++        println!("cargo:rustc-link-arg-bins=/EXPORT:LarpRegisterOnlinePauseHintV2");
          // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
          // not while Windows starts the process: mods that read the host's
          // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
 --- a/apps/larp/src/mods.rs
 +++ b/apps/larp/src/mods.rs
-@@ -790,3 +790,10 @@
+@@ -790,3 +790,13 @@
  pub extern "system" fn LarpSetOverlayInputCapture(capture: i32) {
      larp_hle::modules::gameinput::set_overlay_input_capture(capture != 0);
  }
@@ -18,8 +18,11 @@
 +/// Registers the Larp Online pause hint handler for the life of this process.
 +#[cfg(windows)]
 +#[unsafe(no_mangle)]
-+pub extern "system" fn LarpRegisterOnlinePauseHintV1(handler: extern "system" fn(i32) -> i32) {
-+    larp_hle::pausebutton::register_online(handler);
++pub extern "system" fn LarpRegisterOnlinePauseHintV2(
++    open: extern "system" fn(i32) -> i32,
++    pad: extern "system" fn(u32),
++) {
++    larp_hle::pausebutton::register_online(open, pad);
 +}
 --- a/crates/larp-gpu/src/overlay/painted/button.rs
 +++ b/crates/larp-gpu/src/overlay/painted/button.rs
@@ -137,7 +140,31 @@
 
 --- a/crates/larp-hle/src/modules/gameinput.rs
 +++ b/crates/larp-hle/src/modules/gameinput.rs
-@@ -1105,10 +1105,14 @@
+@@ -602,6 +602,23 @@
+     if let Some(to) = prompt {
+         device::prompt_changed(to);
+     }
++}
++
++fn online_pad_buttons(pad: &PadState) -> u32 {
++    // LarpRegisterOnlinePauseHintV2 uses consecutive bits for Up, Down, Select and Back.
++    let up = pad.buttons & UP != 0 || pad.left_y > 0.5;
++    let down = pad.buttons & DOWN != 0 || pad.left_y < -0.5;
++    u32::from(up) | (u32::from(down) << 1)
++        | (u32::from(pad.buttons & A != 0) << 2) | (u32::from(pad.buttons & B != 0) << 3)
++}
++
++#[cfg(test)]
++#[test]
++fn online_pad_buttons_accept_digital_and_analog_navigation() {
++    let pad = PadState { buttons: UP | A, left_y: -0.6, ..Default::default() };
++    assert_eq!(online_pad_buttons(&pad), 0b0111);
++    let pad = PadState { buttons: B, left_y: 0.5, ..Default::default() };
++    assert_eq!(online_pad_buttons(&pad), 0b1000);
+ }
+
+ /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
+@@ -1105,10 +1122,19 @@
          let keys = perf_key(keys);
          // Use the same neutral readings for mod overlays, settings and pipeline prewarm.
          crate::pausebutton::poll(paused);
@@ -149,6 +176,11 @@
              !keys.is_empty() || pads.iter().flatten().any(PadState::pressed) || mouse::host_buttons_held()
          });
 -        let blocked = overlay_blocks || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
++        if overlay_blocks {
++            crate::pausebutton::online_pad(|| pads.iter().flatten().fold(0, |buttons, pad| {
++                buttons | online_pad_buttons(pad)
++            }));
++        }
 +        let blocked = online_opened || overlay_blocks || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
          // The controller remap, after the menu read the physical buttons.
          let map = mouse::pad_map();
@@ -164,16 +196,26 @@
  use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
  use larp_gpu::overlay::{self, ButtonArt, ButtonHint};
-@@ -29,6 +29,27 @@
+@@ -29,6 +29,37 @@
  static PAUSED: AtomicBool = AtomicBool::new(false);
  /// The hint the row was drawn with, as [`hint_code`] (0: none).
  static HINT: AtomicU8 = AtomicU8::new(0);
 +const ONLINE_KEY: u8 = b'O';
-+static ONLINE: OnceLock<extern "system" fn(i32) -> i32> = OnceLock::new();
++struct OnlineHandlers {
++    open: extern "system" fn(i32) -> i32,
++    pad: extern "system" fn(u32),
++}
++static ONLINE: OnceLock<OnlineHandlers> = OnceLock::new();
 +static ONLINE_HELD: AtomicBool = AtomicBool::new(false);
 +
-+pub fn register_online(handler: extern "system" fn(i32) -> i32) {
-+    let _ = ONLINE.set(handler);
++pub fn register_online(open: extern "system" fn(i32) -> i32, pad: extern "system" fn(u32)) {
++    let _ = ONLINE.set(OnlineHandlers { open, pad });
++}
++
++pub(crate) fn online_pad(buttons: impl FnOnce() -> u32) {
++    if let Some(handlers) = ONLINE.get() {
++        (handlers.pad)(buttons());
++    }
 +}
 +
 +/// Opens the registered hint on a fresh press of the displayed control.
@@ -185,14 +227,14 @@
 +    }
 +    let pad_prompt = shows_pad_button();
 +    let activate = if pad_prompt { right_stick } else { key };
-+    activate && ONLINE.get().is_some_and(|open| open(i32::from(pad_prompt)) != 0)
++    activate && ONLINE.get().is_some_and(|handlers| (handlers.open)(i32::from(pad_prompt)) != 0)
 +}
 +
 +pub(crate) fn online_key() -> u8 { ONLINE_KEY }
 
  /// The keys `controls.ini` binds to the pad's Y, read when the row is drawn.
  static Y_KEYS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-@@ -39,7 +60,7 @@
+@@ -39,7 +70,7 @@
 
  /// Whether the row shows a pad's button (Y or the triangle), not a key cap.
  fn shows_pad_button() -> bool {
@@ -201,7 +243,7 @@
  }
 
  /// Whether a pad's Y opens the settings menu now: the row shows a pad's button.
-@@ -97,6 +118,7 @@
+@@ -97,6 +128,7 @@
          ButtonHint::Xbox => 1,
          ButtonHint::PlayStation => 2,
          ButtonHint::Key(_) => 3,
@@ -209,7 +251,7 @@
      };
      let outlines = art.map_or(0, |art| 1 + u8::from(art.y_icon.is_some()));
      device * 4 + outlines
-@@ -118,7 +140,8 @@
+@@ -118,7 +150,8 @@
      if PAUSED.swap(paused, Ordering::Relaxed) != paused {
          tracing::info!(paused, flags = ?crate::mousehook::pause_flags(), "pause button: pause menu {}", if paused { "open" } else { "closed" });
      }
@@ -219,7 +261,7 @@
      let show = paused && !covered;
      let was = SHOWN.swap(show, Ordering::Relaxed);
      if !show {
-@@ -131,10 +154,15 @@
+@@ -131,10 +164,15 @@
          return;
      }
      let (hint, art) = (hint(), art());
