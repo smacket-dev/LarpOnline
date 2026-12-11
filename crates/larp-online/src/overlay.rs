@@ -42,9 +42,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::log;
+use crate::menu_pad::Action as PadAction;
 
 const WM_LARP_REPAINT: u32 = WM_APP + 1;
 const WM_LARP_OPEN_MENU: u32 = WM_APP + 2;
+const WM_LARP_PAD_MENU: u32 = WM_APP + 3;
 const TIMER_TICK: usize = 1;
 const MAX_FEED: usize = 10;
 const SERVER_PAGE_SIZE: usize = 5;
@@ -202,6 +204,7 @@ struct OnlineMenu {
     selected: usize,
     request: u64,
     directory: DirectoryView,
+    pad_hints: bool,
 }
 
 impl OnlineMenu {
@@ -254,7 +257,7 @@ fn refresh_menu() {
     });
 }
 
-fn open_menu() {
+fn open_menu(pad_hints: bool) {
     if CHAT_OPEN.load(Ordering::Acquire) || menu_open() {
         return;
     }
@@ -269,6 +272,7 @@ fn open_menu() {
         selected: 0,
         request: 0,
         directory: DirectoryView::Loading,
+        pad_hints,
     });
     log::line("menu: open");
     refresh_menu();
@@ -280,6 +284,32 @@ pub(crate) fn request_menu() {
         // SAFETY: the game-window subclass handles this message on the input thread.
         unsafe { PostMessageW(hwnd as HWND, WM_LARP_OPEN_MENU, 0, 0) };
     }
+}
+
+pub(crate) fn pad_menu_focus() -> Option<bool> {
+    let game = GAME_HWND.load(Ordering::Acquire) as HWND;
+    if game.is_null() || unsafe { GetForegroundWindow() } != game
+        || CHAT_OPEN.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    Some(menu_open())
+}
+
+pub(crate) fn send_pad_action(action: PadAction) {
+    let game = GAME_HWND.load(Ordering::Acquire);
+    if game != 0 {
+        // SAFETY: only the game window's subclass consumes these mod messages.
+        unsafe { PostMessageW(game as HWND, WM_LARP_PAD_MENU, action as usize, 0) };
+    }
+}
+
+fn move_menu(offset: isize, pad_hints: bool) {
+    if let Some(menu) = MENU.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        menu.move_selection(offset);
+        menu.pad_hints = pad_hints;
+    }
+    redraw_menu();
 }
 
 fn close_menu(reason: &str) {
@@ -342,6 +372,12 @@ pub fn init(dir: PathBuf) {
         .name("larp-online overlay".into())
         .spawn(ui_thread)
         .ok();
+    if host_input_capture().is_some() {
+        std::thread::Builder::new()
+            .name("larp-online controller".into())
+            .spawn(crate::menu_pad::poll)
+            .ok();
+    }
 }
 
 pub fn set_connection(status: &str, detail: Option<&str>) {
@@ -734,8 +770,21 @@ unsafe extern "system" fn game_subclass_proc(
     };
 
     if msg == WM_LARP_OPEN_MENU {
-        if game_focused_and_no_chat() {
-            open_menu();
+        if menu_open() {
+            close_menu("command");
+        } else if game_focused_and_no_chat() {
+            open_menu(false);
+        }
+        return 0;
+    }
+    if msg == WM_LARP_PAD_MENU {
+        match (pad_menu_focus(), PadAction::from_message(wparam)) {
+            (Some(false), Some(PadAction::Open)) => open_menu(true),
+            (Some(true), Some(PadAction::Up)) => move_menu(-1, true),
+            (Some(true), Some(PadAction::Down)) => move_menu(1, true),
+            (Some(true), Some(PadAction::Confirm)) => confirm_menu(),
+            (Some(true), Some(PadAction::Back)) => close_menu("controller back"),
+            _ => {}
         }
         return 0;
     }
@@ -751,10 +800,7 @@ unsafe extern "system" fn game_subclass_proc(
                 VK_ESCAPE if !repeated => close_menu("back"),
                 VK_RETURN if !repeated => confirm_menu(),
                 VK_UP | VK_DOWN => {
-                    if let Some(menu) = MENU.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                        menu.move_selection(if wparam as u16 == VK_UP { -1 } else { 1 });
-                    }
-                    redraw_menu();
+                    move_menu(if wparam as u16 == VK_UP { -1 } else { 1 }, false);
                 }
                 _ => {}
             }
@@ -788,7 +834,7 @@ unsafe extern "system" fn game_subclass_proc(
         KeyAction::ToggleMode => {
             // SAFETY: GetKeyState reads the modifier state for this thread's input message.
             if unsafe { GetKeyState(VK_SHIFT.into()) } < 0 {
-                open_menu();
+                open_menu(false);
                 return 0;
             }
             let allow = {
@@ -1344,7 +1390,12 @@ fn draw_online_menu(surface: &mut Surface, w: i32, h: i32, menu: &OnlineMenu, co
         );
         y += row_h;
     }
-    surface.draw_text(left + 12, y + 9, "↑ ↓  Move     Enter  Select     Esc  Back", 0xf1e1ef, false);
+    let hints = if menu.pad_hints {
+        "D-pad/L stick  Move   A  Select   B  Back"
+    } else {
+        "↑ ↓  Move     Enter  Select     Esc  Back"
+    };
+    surface.draw_text(left + 12, y + 9, hints, 0xf1e1ef, false);
 }
 
 fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
@@ -1741,7 +1792,9 @@ mod tests {
 
     #[test]
     fn online_menu_navigation_stays_within_available_rows() {
-        let mut menu = OnlineMenu { selected: 0, request: 1, directory: DirectoryView::Loading };
+        let mut menu = OnlineMenu {
+            selected: 0, request: 1, directory: DirectoryView::Loading, pad_hints: false,
+        };
         menu.move_selection(-1);
         assert_eq!(menu.selected, 0);
         menu.move_selection(4);

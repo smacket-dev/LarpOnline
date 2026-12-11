@@ -109,6 +109,8 @@ Use `/servers` and then `/join NUMBER` to join from the public directory. Use `/
 
 On a build with overlay input capture, also try **Shift+F2**. Check that **Up** and **Down** move the highlight, **Enter** joins the selected server, and **Esc** restores game input. Use a local list with six or more entries to check scrolling. Repeat with an empty list and an unavailable source. Confirm that leaving the game window releases input capture.
 
+With an Xbox or XInput-compatible controller, hold **View** and press **D-pad Up**. The opening press should leave the first row selected. After letting both buttons go, try the D-pad and left stick. Hold a direction to scroll, use **B** to close, then open it again and use **A** to join. Confirm that normal game input resumes after you release the buttons.
+
 Each entry needs a `name`, a relay or tunnel `address` in `hostname:port` form, and a 64-digit `fingerprint`. Optional fields are `region`, `max_players`, and `rules`. Private LAN sessions can use the direct address and fingerprint above without setting `servers`.
 
 ## Verify a private position checkpoint

@@ -26,6 +26,7 @@ mod native;
 mod transition;
 mod arena;
 pub mod overlay;
+mod menu_pad;
 pub mod pe;
 pub mod secrets;
 mod pin;
