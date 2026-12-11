@@ -10,6 +10,12 @@ const CONTROLLER_KIND: u64 = 0x076d_4a40;
 const POSITION_SWITCH_PHASE: u64 = 0x076d_4b10;
 const POSITION_SWITCH_FLAGS: u64 = 0x076d_4a90;
 const POSITION_SWITCH_READY: u64 = 0x076d_4ab4;
+const SCENE_QUERY: u64 = 0x0265_18a9;
+const DESTINATION_SCENE: u64 = 0x07c2_60e0;
+const SCENE_QUERY_CODE: [u8; 18] = [
+    0x48, 0x8d, 0x0d, 0x30, 0x48, 0x5d, 0x05, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5e, 0xe9,
+    0x85, 0x25, 0x7d, 0x02,
+];
 const START_POSITION_SWITCH: u64 = 0x0447_dfa0;
 const CONTINUE_POSITION_SWITCH: u64 = 0x0448_7c30;
 const SET_POSITION_SWITCH_DESTINATION: u64 = 0x0447_e9e0;
@@ -102,6 +108,15 @@ struct Sample {
     phase: Option<u32>,
     flags: Option<u32>,
     ready: Option<u8>,
+    destination_scene: Option<DestinationScene>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DestinationScene {
+    streaming: u8,
+    mode: u32,
+    resources_ready: u8,
+    loader_ready: u8,
 }
 
 struct Trace {
@@ -268,11 +283,26 @@ pub fn on_tick(base: u64, ped: Option<u64>) {
     } else {
         (None, None, None)
     };
-    let sample = Sample { active, kind, ped, phase, flags, ready };
+    let destination_scene = (phase == Some(8)).then(|| sample_destination_scene(base)).flatten();
+    let sample = Sample { active, kind, ped, phase, flags, ready, destination_scene };
     if current.last.as_ref() != Some(&sample) {
         log::line(&format!(
-            "character switch: active={active} controller={kind} phase={phase:?} flags={flags:x?} ready={ready:x?} player={ped:x?}"
+            "character switch: active={active} controller={kind} phase={phase:?} flags={flags:x?} ready={ready:x?} player={ped:x?} scene={:?}",
+            sample.destination_scene
         ));
         current.last = Some(sample);
     }
+}
+
+fn sample_destination_scene(base: u64) -> Option<DestinationScene> {
+    if read(base + SCENE_QUERY) != Some(SCENE_QUERY_CODE) {
+        return None;
+    }
+    let fields = read::<0x36>(base + DESTINATION_SCENE + 0xc0)?;
+    Some(DestinationScene {
+        streaming: fields[0],
+        mode: u32::from_le_bytes(fields[4..8].try_into().unwrap()),
+        resources_ready: fields[0x34],
+        loader_ready: fields[0x35],
+    })
 }

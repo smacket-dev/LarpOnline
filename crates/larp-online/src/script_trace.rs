@@ -14,26 +14,34 @@ type Identity = (u32, u32);
 struct LiveThreads {
     observed: BTreeSet<Identity>,
     missing: BTreeSet<Identity>,
+    phases: BTreeMap<Identity, u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Change {
     Seen(Identity, u8),
+    Phase(Identity, u32),
     Gone(Identity),
 }
 
 impl LiveThreads {
-    fn sample(&mut self, current: BTreeMap<Identity, u8>) -> Vec<Change> {
+    fn sample(&mut self, current: BTreeMap<Identity, (u8, Option<u32>)>) -> Vec<Change> {
         let mut changes = Vec::new();
         let missing: BTreeSet<_> = self.observed.iter().filter(|id| !current.contains_key(id)).copied().collect();
         for &id in self.missing.intersection(&missing) {
             self.observed.remove(&id);
+            self.phases.remove(&id);
             changes.push(Change::Gone(id));
         }
         self.missing = missing;
-        for (id, state) in current {
+        for (id, (state, phase)) in current {
             if self.observed.insert(id) {
                 changes.push(Change::Seen(id, state));
+            }
+            if let Some(phase) = phase {
+                if self.phases.insert(id, phase) != Some(phase) {
+                    changes.push(Change::Phase(id, phase));
+                }
             }
         }
         changes
@@ -103,12 +111,15 @@ pub(crate) fn poll() {
     }
     let current = sample.threads.iter()
         .filter(|thread| thread.state != 7 && trace.filter.is_none_or(|hash| thread.hash == hash))
-        .map(|thread| ((thread.hash, thread.id), thread.state))
+        .map(|thread| ((thread.hash, thread.id), (thread.state, thread.prologue_phase)))
         .collect();
     for change in trace.live.sample(current) {
         match change {
             Change::Seen((hash, id), state) => {
                 log::line(&format!("script trace: present program={hash:#010x} thread={id} state={state}"));
+            }
+            Change::Phase((hash, id), phase) => {
+                log::line(&format!("script trace: program={hash:#010x} thread={id} phase={phase:#010x}"));
             }
             Change::Gone((hash, id)) => {
                 log::line(&format!("script trace: no longer live program={hash:#010x} thread={id}"));
@@ -126,13 +137,27 @@ mod tests {
         let mut threads = LiveThreads::default();
         let first = (0xb5dd_d565, 80);
         let second = (first.0, 81);
-        assert_eq!(threads.sample(BTreeMap::from([(first, 2)])), [Change::Seen(first, 2)]);
+        let current = || BTreeMap::from([(first, (2, None))]);
+        assert_eq!(threads.sample(current()), [Change::Seen(first, 2)]);
         assert!(threads.sample(BTreeMap::new()).is_empty());
-        assert!(threads.sample(BTreeMap::from([(first, 2)])).is_empty());
+        assert!(threads.sample(current()).is_empty());
         assert!(threads.sample(BTreeMap::new()).is_empty());
         assert_eq!(
-            threads.sample(BTreeMap::from([(second, 2)])),
+            threads.sample(BTreeMap::from([(second, (2, None))])),
             [Change::Gone(first), Change::Seen(second, 2)],
         );
+    }
+
+    #[test]
+    fn prologue_phase_changes_survive_an_unavailable_read() {
+        let mut threads = LiveThreads::default();
+        let id = (0xb5dd_d565, 44);
+        let first = 0x2ed3_a984;
+        let second = 0x88de_9033;
+        let sample = |phase| BTreeMap::from([(id, (2, phase))]);
+        assert_eq!(threads.sample(sample(Some(first))), [Change::Seen(id, 2), Change::Phase(id, first)]);
+        assert!(threads.sample(sample(None)).is_empty());
+        assert!(threads.sample(sample(Some(first))).is_empty());
+        assert_eq!(threads.sample(sample(Some(second))), [Change::Phase(id, second)]);
     }
 }

@@ -75,6 +75,10 @@ const MISSION_FLAG_GETTER_BYTES: [u8; 7] = [0x8a, 0x05, 0x62, 0x7d, 0xa4, 0x05, 
 const SCRIPT_UPDATE: u64 = 0x029d_1780;
 const SCRIPT_UPDATE_SLOT: u64 = 0x0630_82a8;
 const ACTIVE_SCRIPT_VTABLE: u64 = SCRIPT_UPDATE_SLOT - 0x18;
+const PROLOGUE_HASH: u32 = 0xb5dd_d565;
+const SCRIPT_PHASE: u64 = 0x424;
+const SCRIPT_PHASE_INIT: u64 = 0x029d_5f6a;
+const SCRIPT_PHASE_INIT_BYTES: [u8; 11] = [0xc7, 0x81, 0x24, 0x04, 0, 0, 0, 0, 0, 0, 0xc3];
 const SCRIPT_BIND_AND_UPDATE: u64 = 0x03de_c220;
 const ACTIVE_THREAD_QUERY: u64 = 0x04f6_1e80;
 const SCRIPT_HASH_IMPLEMENTATION: u64 = 0x020f_36c0;
@@ -515,6 +519,7 @@ pub(crate) struct ScriptThread {
     pub(crate) id: u32,
     pub(crate) hash: u32,
     pub(crate) state: u8,
+    pub(crate) prologue_phase: Option<u32>,
     has_streamer: bool,
 }
 
@@ -567,12 +572,21 @@ pub(crate) fn script_threads() -> Option<ScriptThreadSnapshot> {
             unmatched += 1;
             continue;
         };
+        let hash = u32::from_le_bytes(hash);
+        let prologue_phase = if hash == PROLOGUE_HASH && state != 7
+            && qword(thread) == Some(base + ACTIVE_SCRIPT_VTABLE)
+            && read(base + SCRIPT_PHASE_INIT) == Some(SCRIPT_PHASE_INIT_BYTES)
+        {
+            read::<4>(thread + SCRIPT_PHASE).map(u32::from_le_bytes).filter(|&phase| phase != 0)
+        } else {
+            None
+        };
         if read::<16>(address) != Some(slot) || read::<4>(thread + 0x348) != Some(id.to_le_bytes()) {
             unmatched += 1;
             continue;
         }
         threads.push(ScriptThread {
-            address: thread, id, hash: u32::from_le_bytes(hash), state, has_streamer: streamer != 0,
+            address: thread, id, hash, state, prologue_phase, has_streamer: streamer != 0,
         });
     }
     (layout() == Some((capacity, entries))).then_some(ScriptThreadSnapshot { capacity, unmatched, threads })
