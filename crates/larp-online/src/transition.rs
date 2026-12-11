@@ -12,6 +12,19 @@ const POSITION_SWITCH_FLAGS: u64 = 0x076d_4a90;
 const POSITION_SWITCH_READY: u64 = 0x076d_4ab4;
 const SCENE_QUERY: u64 = 0x0265_18a9;
 const DESTINATION_SCENE: u64 = 0x07c2_60e0;
+const SCENE_RESOURCE_SCAN: u64 = 0x0540_6e82;
+const SCENE_RESOURCE_SCAN_CODE: [u8; 21] = [
+    0x48, 0x8d, 0x05, 0x03, 0xe7, 0x2c, 0x02, 0x83, 0xbe, 0xc4, 0x00, 0x00, 0x00, 0x02,
+    0x0f, 0x84, 0x81, 0x00, 0x00, 0x00, 0x8a,
+];
+const SCENE_RESOURCE_FILTER: u64 = 0x0540_6ee7;
+const SCENE_RESOURCE_FILTER_CODE: [u8; 20] = [
+    0x45, 0x0f, 0xb6, 0x89, 0x84, 0x00, 0x00, 0x00, 0x41, 0xf6, 0xc1, 0x48, 0x75, 0xcb,
+    0x41, 0xf6, 0xc1, 0x03, 0x74, 0xc5,
+];
+const DESTINATION_RESOURCE_BIT: u64 = 0x076d_558c;
+const STREAMING_RESOURCE_LIST: u64 = 0x076b_8fb0;
+const MAX_SCENE_RESOURCES: u64 = 16_384;
 const SCENE_QUERY_CODE: [u8; 18] = [
     0x48, 0x8d, 0x0d, 0x30, 0x48, 0x5d, 0x05, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5e, 0xe9,
     0x85, 0x25, 0x7d, 0x02,
@@ -113,15 +126,20 @@ struct Sample {
 
 #[derive(Debug, PartialEq, Eq)]
 struct DestinationScene {
+    active: u8,
     streaming: u8,
     mode: u32,
     resources_ready: u8,
     loader_ready: u8,
+    direct_dependencies: u32,
+    streaming_groups: u32,
 }
 
 struct Trace {
     until: Instant,
     last: Option<Sample>,
+    next_resource_sample: Instant,
+    last_resource_blockers: Option<u32>,
 }
 
 static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
@@ -142,6 +160,8 @@ pub fn start(base: u64) {
     *TRACE.lock().unwrap_or_else(|error| error.into_inner()) = Some(Trace {
         until: Instant::now() + Duration::from_secs(120),
         last: None,
+        next_resource_sample: Instant::now(),
+        last_resource_blockers: None,
     });
     log::line("character switch: tracing on the game thread for two minutes");
 }
@@ -284,6 +304,23 @@ pub fn on_tick(base: u64, ped: Option<u64>) {
         (None, None, None)
     };
     let destination_scene = (phase == Some(8)).then(|| sample_destination_scene(base)).flatten();
+    if destination_scene.as_ref().is_some_and(|scene| {
+        scene.active == 1 && scene.streaming == 1 && scene.mode != 2
+            && scene.loader_ready == 1 && scene.resources_ready == 0
+    }) {
+        let now = Instant::now();
+        if now >= current.next_resource_sample {
+            current.next_resource_sample = now + Duration::from_millis(250);
+            if let Some(blockers) = scene_resource_blockers(base)
+                && current.last_resource_blockers != Some(blockers)
+            {
+                log::line(&format!("character switch: destination resources pending={blockers}"));
+                current.last_resource_blockers = Some(blockers);
+            }
+        }
+    } else {
+        current.last_resource_blockers = None;
+    }
     let sample = Sample { active, kind, ped, phase, flags, ready, destination_scene };
     if current.last.as_ref() != Some(&sample) {
         log::line(&format!(
@@ -298,11 +335,54 @@ fn sample_destination_scene(base: u64) -> Option<DestinationScene> {
     if read(base + SCENE_QUERY) != Some(SCENE_QUERY_CODE) {
         return None;
     }
-    let fields = read::<0x36>(base + DESTINATION_SCENE + 0xc0)?;
+    let fields = read::<0xf6>(base + DESTINATION_SCENE)?;
     Some(DestinationScene {
-        streaming: fields[0],
-        mode: u32::from_le_bytes(fields[4..8].try_into().unwrap()),
-        resources_ready: fields[0x34],
-        loader_ready: fields[0x35],
+        active: fields[0],
+        streaming: fields[0xc0],
+        mode: u32::from_le_bytes(fields[0xc4..0xc8].try_into().unwrap()),
+        resources_ready: fields[0xf4],
+        loader_ready: fields[0xf5],
+        direct_dependencies: u32::from_le_bytes(fields[0x44..0x48].try_into().unwrap()),
+        streaming_groups: u32::from_le_bytes(fields[0x84..0x88].try_into().unwrap()),
     })
+}
+
+/// Mirrors the title's read-only filter for the destination's resource list.
+fn scene_resource_blockers(base: u64) -> Option<u32> {
+    if read(base + SCENE_RESOURCE_SCAN) != Some(SCENE_RESOURCE_SCAN_CODE)
+        || read(base + SCENE_RESOURCE_FILTER) != Some(SCENE_RESOURCE_FILTER_CODE)
+    {
+        return None;
+    }
+    let bit = read::<1>(base + DESTINATION_RESOURCE_BIT)?[0];
+    let mask = 1u64.checked_shl(u32::from(bit))?;
+    let list = base + STREAMING_RESOURCE_LIST;
+    let range = read::<16>(list)?;
+    let start = u64::from_le_bytes(range[..8].try_into().unwrap());
+    let end = u64::from_le_bytes(range[8..].try_into().unwrap());
+    let bytes = end.checked_sub(start)?;
+    if bytes % 0x20 != 0 || bytes / 0x20 > MAX_SCENE_RESOURCES {
+        return None;
+    }
+    if bytes == 0 {
+        return Some(0);
+    }
+    let mut entries = vec![0; bytes as usize];
+    if !crate::player::read_into(start, &mut entries) {
+        return None;
+    }
+    let mut blockers = 0;
+    for entry in entries.chunks_exact(0x20) {
+        let object = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let scenes = u64::from_le_bytes(entry[0x10..0x18].try_into().unwrap());
+        if object == 0 || (scenes >> 8) & mask == 0 {
+            continue;
+        }
+        let resource = crate::player::qword(object.checked_add(0x20)?)?;
+        if resource != 0 {
+            let flags = read::<1>(resource.checked_add(0x84)?)?[0];
+            blockers += u32::from(flags & 0x48 == 0 && flags & 3 != 0);
+        }
+    }
+    (read(list) == Some(range)).then_some(blockers)
 }
