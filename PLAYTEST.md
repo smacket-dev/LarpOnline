@@ -1,6 +1,6 @@
 # Larp Online playtest
 
-Use two Windows x64 PCs on the same private network. Each player needs a working Larp install with the Xbox Series master build starting `b99f876b74d4a77f`. Use the protocol 8 server, bot, and DLL from this package together. Pick a free-roam meeting spot and save your story progress before joining.
+Use two Windows x64 PCs on the same private network. Each player needs a working Larp install with the Xbox Series master build starting `b99f876b74d4a77f`. Use the server, bot, and DLL from the same package. Pick a free-roam meeting spot and save your story progress before joining.
 
 ## Host the relay
 
@@ -50,6 +50,12 @@ Find each client's `larp_online.ini`, `larp_online.log`, and command file in `ta
 
 The one-PC protocol 8 test used `-Console series-s -CardBudgetMB 4096` for the guest. Both clients exchanged chat and free-roam positions and spawned each other's characters when they came within range. The guest applied the host's clock and weather, then left and restored its story position. It was closed when system commit headroom reached roughly 1.6 GiB. Use two PCs for longer checks.
 
+## Verify remote character models
+
+Use matching client and server builds. Join from two games with different character models and meet in the same streamed area. The remote character may first appear with the local model while its own asset loads. Check that it changes to the other player's model without requiring a rejoin. Move out of range, return, and then disconnect. Confirm that the remote character disappears when out of range or disconnected and returns when snapshots resume.
+
+For a streaming check, use a registered model absent from the observing game at the start. Check `larp_online.log` for a queued request, a loaded asset, a character upgrade, and release of the request. Repeat after the peer changes their model during the same connection. Verify that the existing character stays visible while the replacement loads and that leaving removes the character.
+
 ## Protocol 8 local client and bot test
 
 On December 10, the isolated Series X client joined a pinned local server, exchanged chat with a bot, and sent free-roam movement. It blocked a story-save write while online and restored the saved story position on leave. After rejoin, a nearby bot spawned an owned character, paused movement snapshots for six seconds, and spawned a replacement when snapshots resumed. The game applied 17:45 and rain, and the bot received the world updates. That build predates the new server-side combat checks. Live combat, secret discovery, shared vehicle handoff, gait, and overlay layout still need acceptance.
@@ -84,8 +90,10 @@ Set-Content -LiteralPath .\larp_online.cmd -Encoding ascii -Value story
 - Have one player move more than 140 m away, then come back within 120 m. Check that their character disappears and returns.
 - Have the guest return to story and rejoin. Check that the host sees the departure and return. At the end, both players should return to their original story positions.
 - Have one player drive. Check that the other player can see the vehicle, get into a passenger seat, and get out. Swap drivers and repeat before returning to story.
+- During the swap, have the driver vacate the seat while the passenger stays in the car. Confirm the car stays present and stops following the former driver's updates. When the second player takes the wheel, check that both games still use the same car and that the remaining passenger can ride with the new driver.
+- For vehicle streaming, have the driver bring an automobile whose model is absent from the observer's game. Check that the car first appears with the driver's model. In `larp_online.log`, check that the vehicle spawns with the token from its model request and that the request is then released. Drive out of range and return. Check that the car and driver disappear and reappear together and that the observer can board the returned car.
 - While online, send chat and try `/clock 17 45` and `/weather rain`. Compare the overlay and game world on both PCs.
-- To test W5, set `secrets` in `larp_online.ini` to a user-provided TSV with the `asset_key32`, `asset`, `load_mode`, and `min_x/min_y/min_z/max_x/max_y/max_z` columns. The mod considers only `PlayerInBounds` rows, reports first entry once per local process, and relays the zone ID to peers. Use the same game-version TSV on both PCs. This reports entry into the configured bounds; it does not yet prove the game's secret-completion state.
+- To test W5, set `secrets` in `larp_online.ini` to a user-provided TSV with the `asset_key32`, `asset`, `load_mode`, and `min_x/min_y/min_z/max_x/max_y/max_z` columns. Use the same game-version TSV on both PCs. Enter and leave a `PlayerInBounds` region. The host and peer should each see a region notice, and repeated crossings in the same session should produce no additional peer notice. A retry can finish after leaving the bounds. The test covers region entry. The game's secret-completion state requires a separate test.
 
 To test chat from the command file, run this in `Larp\mods`. Both logs should show the server's copy of the message.
 
@@ -100,6 +108,42 @@ Keep `larp_online.log` from both PCs and note what each player saw. The mod star
 Use `/servers` and then `/join NUMBER` to join from the public directory. Use `/servers 2` to see the next page. The connection pins the fingerprint in the selected entry. Set `servers` in `larp_online.ini` to a local JSON file or custom HTTPS feed to use a different directory. Forks can override the default HTTPS feed with `LARP_ONLINE_DIRECTORY_URL` at build time. Private joins by address or invite work without the directory.
 
 Each entry needs a `name`, a relay or tunnel `address` in `hostname:port` form, and a 64-digit `fingerprint`. Optional fields are `region`, `max_players`, and `rules`. Private LAN sessions can use the direct address and fingerprint above without setting `servers`.
+
+## Verify a private position checkpoint
+
+Use the matching server and DLL with the [profile setup](docs/PLAYING.md#resume-your-position-on-a-private-server), and run the client with an isolated save profile. Start the server with `--profiles` and keep its data directory between restarts.
+
+1. Load into free roam and note your story position. Join with **F2**, walk to a recognizable nearby spot, then leave with `/story`. Confirm that you return to your original position.
+2. Restart the server using the same data directory. Rejoin with the same personal key. Confirm that the character returns to the online spot and the log records `profile: resumed online position`.
+3. Leave again and confirm your story position returns. Launch a second profile with the same display name and a different key, and confirm it starts at its own current location.
+4. Rejoin with the first key while seated in a local car. Stay seated until you see the notice that your checkpoint was kept. Verify that another player receives your movement. Get out and leave, then rejoin on foot and confirm that the previously saved position still loads.
+5. Repeat the seated timeout. Get out at a new spot and enter `/checkpoint here`. Leave and rejoin on foot. Confirm that your character resumes at the new spot.
+
+## Verify a street race
+
+Set up three zones using the [hosting guide](docs/HOSTING.md#create-a-street-race). Join from two game clients and register both drivers with `/race join`. With one car outside the start zone, confirm `/race start` reports that the drivers are unready. Move both cars into the zone, start the countdown, and wait for **Go!**.
+
+Have one driver visit the finish before the middle checkpoint. Confirm that the HUD still points to the middle checkpoint. Have that driver visit the middle checkpoint and then finish. Have the second driver withdraw with `/race leave`. Confirm `/race results` reports one timed finish and one DNF.
+
+## Verify a cooperative mission
+
+Configure two rally areas using the [hosting guide](docs/HOSTING.md#create-a-cooperative-mission). Have two players join the mission and start it. Leave one player outside the first area for at least three seconds and confirm that the objective stays active. Move both players inside and confirm that the HUD gives both players the second objective after three seconds. Finish the second rally and check `/mission result`. Start another run, have one player disconnect, and confirm the other receives a failure notice and can form a new party.
+
+For a local smoke test with one game, start the bundled bot with `--chat-stdin --at X Y Z`. It walks in a five-meter circle around the coordinates you supply. Wait for its `Connected` message before typing `/mission join`, then join and start from the game. Use overlapping objective areas for the smoke test so the bot's circle fits inside both while the game can move from the first area to the second.
+
+## Verify a server-controlled door
+
+Use matching client and server builds and a known movable door from the [hosting guide](docs/HOSTING.md#move-a-door). Have two players check the local door state. Open it from the server console, including a run where one player approaches the area after the command. Close it and verify both games. Open it again, then return to Story. Check the original local state after the movement settles. Repeat with a player who joins after the console command and a player who disconnects away from the door.
+
+## Verify shared pedestrians and traffic
+
+Start the server with `--shared-population` using matching client and server builds. Join from two games in the same busy area. The first game supplies up to eight nearby pedestrians and six cars. Compare models and movement in the second game. Move outside the area and return, then have the first player leave. Check the log for removal of the first source's pedestrians and cars. Have a third client join to observe the new source.
+
+Observe a car carrying a driver and a passenger. Confirm the second game shows both in the correct seats. If an occupant leaves the car in the source game, check that the second game clears their seat. After leaving the server, check that the replicated cars and occupants are removed.
+
+## Verify an event arena
+
+Configure an arena around a reachable part of free roam. Use the same private server for two clients. Verify that the server accepts an aimed hit when both players are inside and rejects the same hit if one crosses the boundary. Approach a restricted area inside the configured bounds and observe the wanted level. Cross out of the bounds, then re-enter and return to Story. Use the local diagnostic `arena-status` to confirm that the title restores its previous wanted setting on both exit paths.
 
 ## Submit a public server
 

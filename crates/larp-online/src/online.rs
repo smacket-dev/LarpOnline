@@ -20,28 +20,26 @@ use crate::log;
 
 /// The local player's latest state and when the tick saw it.
 static LOCAL: Mutex<Option<(LocalState, Instant)>> = Mutex::new(None);
+static PROFILE: Mutex<ProfileState> = Mutex::new(ProfileState::Disabled);
 const PLAYER_STATE_LIFETIME: Duration = Duration::from_secs(1);
 
 /// Called from the game thread each frame with the player's state.
-pub fn publish(
-    position: [f32; 3],
-    heading: f32,
-    model: Option<u32>,
-    weapon: u32,
-    health: f32,
-    combat_flags: u8,
-    vehicle: Option<VehicleState>,
-) {
+pub fn publish(state: LocalState) {
     if let Ok(mut l) = LOCAL.try_lock() {
-        *l = Some((LocalState { position, heading, model, weapon, health, combat_flags, vehicle }, Instant::now()));
+        *l = Some((state, Instant::now()));
     }
 }
 
 /// The state to send: none if the tick has not run for a second (loading,
 /// menus), so others don't see a frozen player as present.
 fn local() -> Option<LocalState> {
+    let profile = PROFILE.lock().ok()?;
+    if matches!(*profile, ProfileState::Restoring(_)) {
+        return None;
+    }
     let l = LOCAL.lock().ok()?;
-    let (s, at) = (*l)?;
+    let (mut s, at) = (*l)?;
+    s.save_checkpoint &= matches!(*profile, ProfileState::Writable);
     (at.elapsed() < PLAYER_STATE_LIFETIME).then_some(s)
 }
 
@@ -83,7 +81,7 @@ impl Peer {
 
 static PEERS: Mutex<Option<HashMap<u16, Peer>>> = Mutex::new(None);
 
-fn on_event(e: Event) {
+fn on_event(e: Event, has_profile_key: bool) {
     let mut peers = PEERS.lock().unwrap_or_else(|e| e.into_inner());
     let peers = peers.get_or_insert_with(HashMap::new);
     match e {
@@ -92,6 +90,12 @@ fn on_event(e: Event) {
             crate::overlay::set_connection("Connecting", Some(&addr.to_string()));
         }
         Event::Connected { id, fingerprint, pinned } => {
+            *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = if has_profile_key {
+                ProfileState::Writable
+            } else {
+                ProfileState::Disabled
+            };
             MY_ID.store(id, Ordering::Release);
             peers.clear();
             log::line(&format!("online: connected as player {id}"));
@@ -103,6 +107,10 @@ fn on_event(e: Event) {
             crate::overlay::push_notice(&format!("Connected as player #{id}"));
             crate::overlay::set_peers(&[]);
         }
+        Event::ProfilePosition(position) => {
+            *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = ProfileState::Restoring(ProfileRestore::new(position));
+            log::line("profile: waiting for free roam to resume online position");
+        }
         Event::Joined { id, name } => {
             log::line(&format!("online: {name:?} (player {id}) is here"));
             crate::overlay::push_notice(&format!("{name} joined"));
@@ -111,6 +119,7 @@ fn on_event(e: Event) {
             crate::overlay::set_peers(&list);
         }
         Event::Left { id } => {
+            crate::secrets::on_peer_left(id);
             let name = peers.remove(&id).map(|p| p.name).unwrap_or_default();
             log::line(&format!("online: {name:?} (player {id}) left"));
             if !name.is_empty() {
@@ -121,16 +130,28 @@ fn on_event(e: Event) {
         }
         Event::Chat { id, name, text } => {
             log::line(&format!("chat: {name:?} (player {id}): {text:?}"));
-            crate::overlay::push_chat(&name, id, &text);
+            if id == 0 && matches!(name.as_str(), "race" | "mission") {
+                crate::overlay::push_notice(&text);
+            } else {
+                crate::overlay::push_chat(&name, id, &text);
+            }
         }
         Event::World(world) => {
             crate::world::on_remote_world(world);
         }
+        Event::Door { hash, open } => {
+            crate::native::queue_server_door(hash, open);
+        }
+        Event::AmbientSource(id) => crate::puppet::ambient_source(id),
+        Event::Ambient { source, frame } => crate::puppet::receive_ambient(source, frame),
+        Event::Arena(arena) => crate::arena::receive(arena),
         Event::Hit { attacker, target, weapon, amount } => {
             crate::combat::on_hit_received(attacker, target, weapon, amount);
         }
         Event::SecretFound { id, zone } => {
-            if id != MY_ID.load(Ordering::Acquire) {
+            if id == MY_ID.load(Ordering::Acquire) {
+                crate::secrets::on_confirmed(zone);
+            } else if peers.contains_key(&id) {
                 crate::secrets::on_remote_found(id, zone);
             }
         }
@@ -140,7 +161,13 @@ fn on_event(e: Event) {
             }
         }
         Event::Disconnected(why) => {
+            *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = ProfileState::Disabled;
             MY_ID.store(0, Ordering::Release);
+            crate::native::retain_remote_model(|_| false);
+            crate::native::clear_server_doors();
+            crate::puppet::ambient_source(0);
+            crate::arena::clear();
+            crate::secrets::on_disconnected();
             peers.clear();
             crate::world::on_disconnected();
             crate::overlay::set_connection("Disconnected", Some(&why));
@@ -215,7 +242,7 @@ fn interp_vehicle(a: Option<VehicleState>, b: Option<VehicleState>, alpha: f32) 
 fn sample_snapshots(
     snapshots: &VecDeque<TimedState>,
     now: Instant,
-) -> Option<([f32; 3], f32, f32, Option<u32>, u32, f32, u8, Option<VehicleState>)> {
+) -> Option<([f32; 3], f32, f32, Option<u64>, u32, f32, u8, Option<VehicleState>)> {
     let last = *snapshots.back()?;
     // A peer can stay connected while their game is loading and sends no position.
     if now.duration_since(last.at) >= PLAYER_STATE_LIFETIME {
@@ -367,7 +394,7 @@ pub struct PeerView {
     pub position: [f32; 3],
     pub heading: f32,
     pub speed: f32,
-    pub model: Option<u32>,
+    pub model: Option<u64>,
     pub weapon: u32,
     pub health: f32,
     pub combat_flags: u8,
@@ -429,7 +456,86 @@ static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
 static MODE_CHANGE: Mutex<()> = Mutex::new(());
 /// Where the player was in story when going online.
 static STORY_AT: Mutex<Option<[f32; 3]>> = Mutex::new(None);
-static STORY_RETURN: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static STORY_RETURN: Mutex<Option<PendingPosition>> = Mutex::new(None);
+
+struct PendingPosition {
+    target: [f32; 3],
+    last_move: Option<Instant>,
+    arrived_since: Option<Instant>,
+    moved: bool,
+}
+
+impl PendingPosition {
+    fn new(target: [f32; 3]) -> Self {
+        Self { target, last_move: None, arrived_since: None, moved: false }
+    }
+
+    fn confirm(&mut self, position: [f32; 3], now: Instant, move_to: impl FnOnce([f32; 3]) -> bool) -> bool {
+        let near = horiz_dist(self.target, position) <= 1.5 && (self.target[2] - position[2]).abs() <= 2.0;
+        if near {
+            return now.duration_since(*self.arrived_since.get_or_insert(now)) >= Duration::from_millis(150);
+        }
+        self.arrived_since = None;
+        if self.last_move.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1)) {
+            self.last_move = Some(now);
+            self.moved |= move_to(self.target);
+        }
+        false
+    }
+}
+
+const PROFILE_RESUME_TIMEOUT: Duration = Duration::from_secs(10);
+const PROFILE_RETURN_TIMEOUT: Duration = Duration::from_secs(4);
+
+enum ProfileState {
+    Disabled,
+    Writable,
+    Restoring(ProfileRestore),
+    Protected,
+}
+
+struct ProfileRestore {
+    movement: PendingPosition,
+    deadline: Option<Instant>,
+    returning_to_entry: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProfileProgress {
+    Waiting,
+    Resumed,
+    Preserved,
+}
+
+impl ProfileRestore {
+    fn new(target: [f32; 3]) -> Self {
+        Self { movement: PendingPosition::new(target), deadline: None, returning_to_entry: false }
+    }
+
+    fn update(
+        &mut self,
+        position: [f32; 3],
+        on_foot: bool,
+        now: Instant,
+        entry: Option<[f32; 3]>,
+        move_to: impl FnOnce([f32; 3]) -> bool,
+    ) -> ProfileProgress {
+        let deadline = *self.deadline.get_or_insert(now + PROFILE_RESUME_TIMEOUT);
+        if now >= deadline {
+            if !self.returning_to_entry && self.movement.moved && let Some(entry) = entry {
+                self.movement = PendingPosition::new(entry);
+                self.deadline = Some(now + PROFILE_RETURN_TIMEOUT);
+                self.returning_to_entry = true;
+                return ProfileProgress::Waiting;
+            }
+            return ProfileProgress::Preserved;
+        }
+        if on_foot && self.movement.confirm(position, now, move_to) {
+            return if self.returning_to_entry { ProfileProgress::Preserved } else { ProfileProgress::Resumed };
+        }
+        ProfileProgress::Waiting
+    }
+}
 
 /// Startup can join before a character loads. Record the first live position.
 pub fn remember_story_position(position: [f32; 3]) {
@@ -440,24 +546,60 @@ pub fn remember_story_position(position: [f32; 3]) {
     }
 }
 
+/// Runs on the game thread before broadcasting a position to the server.
+pub fn resume_profile(ped: u64, position: [f32; 3]) -> bool {
+    let Ok(mut profile) = PROFILE.try_lock() else { return true };
+    let ProfileState::Restoring(resume) = &mut *profile else { return false };
+    let entry = *STORY_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let on_foot = crate::vehicle::confirmed_on_foot(ped);
+    let progress = resume.update(position, on_foot, Instant::now(), entry, |target| crate::experiment::move_on_foot(ped, target));
+    if progress == ProfileProgress::Waiting { return true; }
+    *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if progress == ProfileProgress::Resumed {
+        *profile = ProfileState::Writable;
+        log::line(&format!("profile: resumed online position {:.2} {:.2} {:.2}", position[0], position[1], position[2]));
+        crate::overlay::push_notice("Resumed your online position");
+    } else {
+        *profile = ProfileState::Protected;
+        log::line("profile: resume timed out, continuing online with the saved checkpoint protected");
+        crate::overlay::push_notice("Saved checkpoint kept. Use /checkpoint here to save a new position.");
+    }
+    true
+}
+
+pub fn checkpoint_here() {
+    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let notice = match *profile {
+        ProfileState::Protected => {
+            *profile = ProfileState::Writable;
+            log::line("profile: enabled checkpoint updates at the player's request");
+            "Checkpoint updates enabled. Your next on-foot position can be saved."
+        }
+        ProfileState::Writable => "Checkpoint updates are already enabled",
+        ProfileState::Restoring(_) => "Wait for your checkpoint to finish loading",
+        ProfileState::Disabled => "No private online profile is connected",
+    };
+    crate::overlay::push_notice(notice);
+}
+
 /// Runs after remote characters and vehicles are removed on the game thread.
-pub fn restore_story_position(ped: u64) -> bool {
+pub fn restore_story_position(ped: u64, position: [f32; 3]) -> bool {
     if !RESTORING_STORY.load(Ordering::Acquire) || is_online_fast() {
         return false;
     }
-    let Ok(mut pending) = STORY_RETURN.try_lock() else { return false };
-    let (Some(at), Some(&set)) = (*pending, crate::experiment::SET_MATRIX.get()) else { return false };
-    if !crate::experiment::set_matrix(set, ped, at) {
-        return false;
+    let Ok(mut pending) = STORY_RETURN.try_lock() else { return true };
+    let Some(restore) = pending.as_mut() else { return true };
+    if !restore.confirm(position, Instant::now(), |target| crate::experiment::move_on_foot(ped, target)) {
+        return true;
     }
     let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((state, timestamp)) = local.as_mut() {
-        state.position = at;
+        state.position = position;
         state.vehicle = None;
         *timestamp = Instant::now();
     }
     *pending = None;
-    log::line(&format!("mode: restored story position {:.2} {:.2} {:.2}", at[0], at[1], at[2]));
+    log::line(&format!("mode: restored story position {:.2} {:.2} {:.2}", position[0], position[1], position[2]));
     RESTORING_STORY.store(false, Ordering::Release);
     true
 }
@@ -499,7 +641,7 @@ pub fn send_hit(target: u16, weapon: u32, amount: f32) {
     }
 }
 
-pub fn send_secret(zone: u32) -> bool {
+pub fn send_secret(zone: u32) {
     let client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
     let result = client
         .as_ref()
@@ -508,7 +650,6 @@ pub fn send_secret(zone: u32) -> bool {
     if let Err(reason) = result {
         log::line(&format!("secrets: {reason}"));
     }
-    result.is_ok()
 }
 
 pub fn toggle_mode(dir: &std::path::Path) {
@@ -529,8 +670,7 @@ pub fn join_target(dir: &std::path::Path, target: &str) {
     let cfg = larp_online_net::client::Config {
         server: target.trim().to_owned(),
         name,
-        fingerprint: None,
-        password: None,
+        ..Default::default()
     }
     .resolve_invite();
     let config = match cfg {
@@ -600,7 +740,8 @@ fn join(settings: Result<Settings, String>) {
     crate::overlay::set_connection("Online (joining)", Some(&config.server));
     crate::overlay::push_notice(&format!("Joining {}...", config.server));
     log::line(&format!("mode: online, joining {} as {:?}", config.server, config.name));
-    match client::spawn(config, Box::new(local), Box::new(on_event)) {
+    let has_profile_key = config.profile_key.is_some();
+    match client::spawn(config, Box::new(local), Box::new(move |event| on_event(event, has_profile_key))) {
         Ok(c) => *client = Some(c),
         Err(e) => {
             ONLINE_FAST.store(false, Ordering::Release);
@@ -633,7 +774,7 @@ fn leave() {
     let mut story = STORY_AT.lock().unwrap_or_else(|e| e.into_inner());
     match story.take() {
         Some(at) => {
-            *STORY_RETURN.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+            *STORY_RETURN.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingPosition::new(at));
             RESTORING_STORY.store(true, Ordering::Release);
             log::line(&format!("mode: story, returning to {:.2} {:.2} {:.2}", at[0], at[1], at[2]));
         }
@@ -648,6 +789,42 @@ mod tests {
     use std::fs;
     use std::net::UdpSocket;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn seated_checkpoint_resume_expires_without_attempting_to_move() {
+        let at = Instant::now() + Duration::from_secs(60);
+        let mut restore = ProfileRestore::new([100.0, 10.0, 3.0]);
+        let entry = [40.0, 10.0, 3.0];
+        let no_move = |_| panic!("a seated player must stay in place");
+        assert_eq!(restore.update(entry, false, at, Some(entry), no_move), ProfileProgress::Waiting);
+        assert_eq!(
+            restore.update(entry, false, at + PROFILE_RESUME_TIMEOUT, Some(entry), no_move),
+            ProfileProgress::Preserved,
+        );
+    }
+
+    #[test]
+    fn checkpoint_resume_confirms_arrival_and_bounds_recovery() {
+        let at = Instant::now();
+        let entry = [40.0, 10.0, 3.0];
+        let target = [100.0, 10.0, 3.0];
+        let arrival_delay = Duration::from_millis(150);
+        let mut resume = ProfileRestore::new(target);
+        assert_eq!(resume.update(entry, true, at, Some(entry), |to| to == target), ProfileProgress::Waiting);
+        assert_eq!(resume.update(target, true, at, Some(entry), |_| false), ProfileProgress::Waiting);
+        assert_eq!(resume.update(target, true, at + arrival_delay, Some(entry), |_| false), ProfileProgress::Resumed);
+
+        let mut failed = ProfileRestore::new(target);
+        assert_eq!(failed.update(entry, true, at, Some(entry), |to| to == target), ProfileProgress::Waiting);
+        let deadline = at + PROFILE_RESUME_TIMEOUT;
+        let misplaced = [95.0, 5.0, 3.0];
+        assert_eq!(failed.update(misplaced, true, deadline, Some(entry), |_| false), ProfileProgress::Waiting);
+        assert_eq!(failed.update(misplaced, true, deadline, Some(entry), |to| to == entry), ProfileProgress::Waiting);
+        assert_eq!(
+            failed.update(misplaced, true, deadline + PROFILE_RETURN_TIMEOUT, Some(entry), |_| false),
+            ProfileProgress::Preserved,
+        );
+    }
 
     #[test]
     fn joining_again_uses_the_edited_config_file() {

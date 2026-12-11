@@ -11,7 +11,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 
 use crate::browser::InviteCode;
-use crate::proto::{Control, Datagram, LocalState, PROTOCOL, State, WorldState, read_control, valid_chat, valid_hit, valid_secret, valid_world, write_control};
+use crate::proto::{AmbientFrame, Control, Datagram, LocalState, PROTOCOL, State, WorldState, read_control, valid_chat, valid_hit, valid_secret, valid_world, write_control};
 use crate::tls;
 
 pub const SEND_INTERVAL: Duration = Duration::from_millis(50);
@@ -29,6 +29,8 @@ pub struct Config {
     pub fingerprint: Option<String>,
     /// Optional server join password.
     pub password: Option<String>,
+    /// Optional personal checkpoint key for the explicitly pinned server.
+    pub profile_key: Option<crate::profile::Key>,
 }
 
 impl Config {
@@ -40,6 +42,7 @@ impl Config {
             name: self.name.clone(),
             fingerprint: self.fingerprint.clone().or(inv.fingerprint),
             password: self.password.clone().or(inv.password),
+            profile_key: self.profile_key,
         })
     }
 }
@@ -48,10 +51,15 @@ impl Config {
 pub enum Event {
     Connecting(SocketAddr),
     Connected { id: u16, fingerprint: String, pinned: bool },
+    ProfilePosition([f32; 3]),
     Joined { id: u16, name: String },
     Left { id: u16 },
     Chat { id: u16, name: String, text: String },
     World(WorldState),
+    Door { hash: u64, open: bool },
+    AmbientSource(u16),
+    Ambient { source: u16, frame: AmbientFrame },
+    Arena(crate::arena::Arena),
     Hit { attacker: u16, target: u16, weapon: u32, amount: f32 },
     SecretFound { id: u16, zone: u32 },
     Peer { id: u16, state: State },
@@ -93,6 +101,9 @@ async fn session_with_chat(
         Ok(c) => c,
         Err(e) => return format!("invite: {e}"),
     };
+    if effective.profile_key.is_some() && effective.fingerprint.is_none() {
+        return "online profiles require a pinned server fingerprint".into();
+    }
     let resolved = tokio::select! {
         biased;
         _ = wait_for_stop(stop) => return "left".into(),
@@ -153,22 +164,27 @@ async fn run(
         Ok(s) => s,
         Err(e) => return format!("stream: {e}"),
     };
-    if let Err(e) = write_control(
-        &mut tx,
-        &Control::Hello {
+    let hello = match config.profile_key {
+        Some(key) => Control::ProfileHello {
+            protocol: PROTOCOL,
+            name: config.name.clone(),
+            password: config.password.clone().unwrap_or_default(),
+            key,
+        },
+        None => Control::Hello {
             protocol: PROTOCOL,
             name: config.name.clone(),
             password: config.password.clone().unwrap_or_default(),
         },
-    )
-    .await
-    {
+    };
+    if let Err(e) = write_control(&mut tx, &hello).await {
         return format!("hello: {e}");
     }
-    let id = match read_control(&mut rx).await {
-        Ok(Control::Welcome { id }) => id,
+    let (id, position) = match read_control(&mut rx).await {
+        Ok(Control::Welcome { id }) => (id, None),
+        Ok(Control::ProfileWelcome { id, position }) if config.profile_key.is_some() => (id, Some(position)),
         Ok(Control::Reject { reason }) => return format!("rejected: {reason}"),
-        Ok(other) => return format!("unexpected {other:?}"),
+        Ok(_) => return "unexpected welcome frame".into(),
         Err(e) => return format!("welcome: {e}"),
     };
     let (out_tx, mut out_rx) = mpsc::channel(OUTGOING_QUEUE);
@@ -176,6 +192,9 @@ async fn run(
         *outbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_tx);
     }
     events(Event::Connected { id, fingerprint, pinned: config.fingerprint.is_some() });
+    if let Some(position) = position {
+        events(Event::ProfilePosition(position));
+    }
     // Keep a partially read frame intact across snapshot ticks and datagrams.
     // The control reader is dropped only when the entire connection ends.
     let controls = async {
@@ -185,6 +204,9 @@ async fn run(
                 Ok(Control::Left { id }) => events(Event::Left { id }),
                 Ok(Control::Chat { id, name, text }) => events(Event::Chat { id, name, text }),
                 Ok(Control::World(world)) => events(Event::World(world)),
+                Ok(Control::Door { hash, open }) => events(Event::Door { hash, open }),
+                Ok(Control::AmbientSource { id }) => events(Event::AmbientSource(id)),
+                Ok(Control::Arena(arena)) => events(Event::Arena(arena)),
                 Ok(Control::Hit { attacker, target, weapon, amount }) => {
                     events(Event::Hit { attacker, target, weapon, amount });
                 }
@@ -196,6 +218,7 @@ async fn run(
     };
     let snapshots = async {
         let mut seq = 0u32;
+        let mut last_ambient = None;
         let mut send = tokio::time::interval(SEND_INTERVAL);
         send.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -203,7 +226,7 @@ async fn run(
                 _ = send.tick() => {
                     if let Some(l) = local() {
                         seq = seq.wrapping_add(1);
-                        let d = Datagram::Own(State {
+                        let state = State {
                             seq,
                             position: l.position,
                             heading: l.heading,
@@ -212,14 +235,24 @@ async fn run(
                             health: l.health,
                             combat_flags: l.combat_flags,
                             vehicle: l.vehicle,
-                        });
+                        };
+                        let d = Datagram::Own { state, save_checkpoint: l.save_checkpoint };
                         let _ = conn.send_datagram(Bytes::from(d.encode()));
+                        if let Some(frame) = l.ambient
+                            && last_ambient != Some(frame.seq)
+                        {
+                            last_ambient = Some(frame.seq);
+                            let message = Datagram::Ambient { source: 0, frame };
+                            let _ = conn.send_datagram(Bytes::from(message.encode()));
+                        }
                     }
                 }
                 d = conn.read_datagram() => match d {
                     Ok(bytes) => {
-                        if let Ok(Datagram::Peer { id, state }) = Datagram::decode(&bytes) {
-                            events(Event::Peer { id, state });
+                        match Datagram::decode(&bytes) {
+                            Ok(Datagram::Peer { id, state }) => events(Event::Peer { id, state }),
+                            Ok(Datagram::Ambient { source, frame }) if source != 0 => events(Event::Ambient { source, frame }),
+                            _ => {}
                         }
                     }
                     Err(e) => return e.to_string(),

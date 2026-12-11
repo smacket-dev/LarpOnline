@@ -59,6 +59,11 @@ pub fn parse(text: &str) -> Result<Settings, String> {
             }
             "password" if value.is_empty() => {}
             "password" => config.password = Some(value.to_owned()),
+            "profile_key" if value.is_empty() => {},
+            "profile_key" => {
+                config.profile_key = Some(larp_online_net::profile::Key::parse(value)
+                    .ok_or_else(|| format!("line {}: profile_key requires 64 hexadecimal digits", n + 1))?);
+            }
             "servers" if value.is_empty() => {}
             "servers" => servers_source = Some(value.to_owned()),
             "secrets" if value.is_empty() => {}

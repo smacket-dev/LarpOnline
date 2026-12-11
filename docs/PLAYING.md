@@ -46,6 +46,23 @@ Typing in the overlay requires a Larp build with overlay input capture. Keyboard
 
 Use the game's normal vehicle controls to approach, enter, and leave vehicles. Shared seats and driver handoff are still being tested. The in-game overlay shows connection status, other players, chat, and world settings. Public servers disable PvP.
 
+## Race with friends
+
+1. Join a server with a configured street course. Open **F4** and use `/race status` to see the course name and start coordinates. Ask the host for the nearest landmark if you need directions.
+2. Each driver enters `/race join`. Drive separate vehicles into the start zone and stay there. Once everyone is ready, any registered driver can use `/race start`.
+3. Wait for **Go!**. Drive through the checkpoints in order. The HUD gives the next checkpoint's coordinates and radius. Use `/race where` to see your current coordinates and `/race status` to repeat the target.
+
+4. After the race, use `/race results` to display the standings. Use `/race leave` to withdraw. Leaving or disconnecting mid-race records a DNF, and the server ends any unfinished run after 15 minutes.
+
+If the host set up event arenas, the game shows the arena name when you enter. Wanted suppression applies inside the arena. On a server with PvP enabled, both players must be inside the same arena for a hit to count.
+
+## Run a cooperative mission
+
+1. Join a server that has a mission configured. Have everyone in your group use `/mission join`. You need at least two players.
+2. Once everyone has joined, one party member enters `/mission start`. The HUD gives you the first objective's name and center coordinates. Ask the host for landmarks and use `/race where` to check your position.
+3. Gather inside the objective area on foot or in vehicles. Everyone must be alive and inside together for three seconds. The next objective appears automatically. Use `/mission status` to show the current objective again.
+4. Finish all objectives within 15 minutes. If anyone leaves the party or disconnects, the run ends. Use `/mission result` to see the last outcome and `/mission join` to start forming a new party.
+
 ## Send commands from PowerShell
 
 If F3 or F4 reports that Larp needs overlay input capture, leave the game running and open PowerShell in the extracted playtest ZIP folder. Set `$mods` to the directory containing your installed DLL. The Online HUD and `larp_online.log` show the replies. Run one command at a time and wait for its reply before sending the next one.
@@ -57,11 +74,26 @@ $mods = 'C:\Games\Larp\mods'
 .\tools\send-larp-online-command.ps1 -ModDirectory $mods -Command 'chat Meet at the pier'
 ```
 
-Use the same helper for `online`, `story`, `join INVITE`, `servers PAGE`, `clock 17 45`, and `weather rain`. It queues the command beside the DLL using `larp_online.cmd`. For an isolated test profile, use the mod directory printed by the isolated launcher.
+Use the same helper for `online`, `story`, `join INVITE`, `servers PAGE`, `clock 17 45`, `weather rain`, `race join`, and `mission join`. It queues the command beside the DLL using `larp_online.cmd`. For an isolated test profile, use the mod directory printed by the isolated launcher.
 
 ## Story saves and optional regions
 
-Save your story game before going online. The mod blocks story-save writes during an online session. To leave, use **F2** or `/story` and allow the character to return to the story position before saving. Keep a separate test profile if you are testing a new build. The Windows ZIP includes the isolated launcher described in [the playtest guide](../PLAYTEST.md).
+Save your story game before going online. The mod blocks story-save writes during an online session and while the return to your story location is pending. To return to story, step out of your vehicle and use **F2** or `/story`. Wait until the character returns before saving. Keep a separate test profile if you are testing a new build. The Windows ZIP includes the isolated launcher described in [the playtest guide](../PLAYTEST.md).
+
+### Resume your position on a private server
+
+If your host enabled checkpoints with `--profiles`, set `server` and `fingerprint` in the INI and add `profile_key =` followed by a private, random 64-digit hex string. You can generate a key with `openssl rand -hex 32`, or use this PowerShell command.
+
+```powershell
+$bytes = [byte[]]::new(32)
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+[BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+```
+
+Use a different key for each server and keep it private. Press **F2** to join using the INI. Rejoining with the same key resumes your last on-foot online checkpoint when your character is controllable and on foot. Your display name can change without affecting your checkpoint. Leave `profile_key` empty to join as a guest. This feature currently stores position. It does not store appearance, vehicles, money, or inventory.
+
+If the game can't confirm that you've reached the saved position, it lets you play with that checkpoint protected. Rejoin to try it again. To replace it, go to the spot you want to save, get out of any vehicle, and enter `/checkpoint here`. The host can save your next on-foot position.
 
 Hosts and players can load a local secret-region TSV using `secrets = path/to/regions.tsv`. Use the same bounds for the supported game build on each PC. The first row should contain the following tab-separated column names.
 

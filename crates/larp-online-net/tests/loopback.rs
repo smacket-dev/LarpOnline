@@ -17,6 +17,390 @@ fn events() -> (Arc<Mutex<Vec<Event>>>, impl Fn(Event) + Send + Sync + Clone) {
 }
 
 #[tokio::test]
+async fn configured_arena_requires_both_players_inside_for_pvp() {
+    let identity = tls::Identity::generate();
+    let arenas = larp_online_net::arena::parse("Pier | -5 -2 -3 5 12 3").unwrap();
+    let arena = arenas[0].clone();
+    let opts = server::ServerOptions { arenas, ..Default::default() };
+    let (endpoint, status) = server::bind_server_with_status(
+        "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+    ).unwrap();
+    let handle = server::new_handle(opts, status, None);
+    tokio::spawn(server::serve_hub(endpoint.clone(), handle, |_| {}));
+    let config = |name: &str| Config {
+        server: endpoint.local_addr().unwrap().to_string(), name: name.into(),
+        fingerprint: Some(identity.fingerprint()), ..Default::default()
+    };
+    async fn wait(log: &Mutex<Vec<Event>>, check: impl Fn(&Event) -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !log.lock().unwrap().iter().any(&check) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    }
+    let (first_log, first_events) = events();
+    let (second_log, second_events) = events();
+    let outside = Arc::new(AtomicBool::new(true));
+    let weapon = larp_online_net::proto::UNARMED_HASH;
+    let first = client::spawn(config("Driver"),
+        Box::new(move || Some(LocalState { health: 100.0, weapon, ..Default::default() })),
+        Box::new(first_events)).unwrap();
+    wait(&first_log, |e| *e == Event::Arena(arena.clone())).await;
+    let second = client::spawn(config("Passenger"), Box::new({
+        let outside = outside.clone();
+        move || Some(LocalState {
+            position: [0.0, if outside.load(Ordering::Relaxed) { 14.0 } else { 10.0 }, 0.0],
+            health: 100.0, ..Default::default()
+        })
+    }), Box::new(second_events)).unwrap();
+    wait(&second_log, |e| *e == Event::Arena(arena.clone())).await;
+    wait(&first_log, |e| matches!(e, Event::Peer { id: 2, state } if state.position[1] == 14.0)).await;
+    first.send_hit(2, weapon, 10.0).unwrap();
+    first.send_chat("outside checked").unwrap();
+    wait(&second_log, |e| matches!(e, Event::Chat { text, .. } if text == "outside checked")).await;
+    assert!(!second_log.lock().unwrap().iter().any(|e| matches!(e, Event::Hit { .. })));
+    outside.store(false, Ordering::Relaxed);
+    wait(&first_log, |e| matches!(e, Event::Peer { id: 2, state } if state.position[1] == 10.0)).await;
+    first.send_hit(2, weapon, 10.0).unwrap();
+    wait(&second_log, |e| matches!(e, Event::Hit { attacker: 1, target: 2, .. })).await;
+    tokio::task::spawn_blocking(move || { first.stop(); second.stop(); }).await.unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn shared_pedestrians_follow_the_current_source() {
+    use larp_online_net::proto::{AMBIENT_LIMIT, TRAFFIC_LIMIT, TRAFFIC_SEATS, AmbientFrame, AmbientPed, TrafficCar};
+    let identity = tls::Identity::generate();
+    let opts = server::ServerOptions { shared_pedestrians: true, ..Default::default() };
+    let (endpoint, status) = server::bind_server_with_status(
+        "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+    ).unwrap();
+    let handle = server::new_handle(opts, status, None);
+    tokio::spawn(server::serve_hub(endpoint.clone(), handle, |_| {}));
+    let spawn = |name: &str, ped_id: u32| {
+        let (log, listener) = events();
+        let config = Config {
+            server: endpoint.local_addr().unwrap().to_string(),
+            fingerprint: Some(identity.fingerprint()), name: name.into(), ..Default::default()
+        };
+        let mut peds = [None; AMBIENT_LIMIT];
+        peds[0] = Some(AmbientPed { id: ped_id, model: 0x123456789abcdef0, position: [2.0, 0.0, 0.0], heading: 1.0 });
+        let mut cars = [None; TRAFFIC_LIMIT];
+        let mut occupants = [0; TRAFFIC_SEATS];
+        occupants[0] = 0x456789abcdef0123;
+        cars[0] = Some(TrafficCar { id: ped_id + 100, model: 0x9876543210abcdef, position: [5.0, 0.0, 0.0],
+            quat: [0.0, 0.0, 0.0, 1.0], velocity: [3.0, 0.0, 0.0], occupants });
+        let start = std::time::Instant::now();
+        let client = client::spawn(config, Box::new(move || Some(LocalState {
+            position: [0.0; 3],
+            ambient: Some(AmbientFrame { seq: (start.elapsed().as_millis() / 130) as u32, peds, cars }),
+            ..Default::default()
+        })), Box::new(listener)).unwrap();
+        (client, log)
+    };
+    async fn wait(log: &Mutex<Vec<Event>>, check: impl Fn(&Event) -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !log.lock().unwrap().iter().any(&check) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("expected ambient event");
+    }
+    let (first, first_log) = spawn("Source", 11);
+    wait(&first_log, |event| *event == Event::AmbientSource(1)).await;
+    let (second, second_log) = spawn("Next source", 22);
+    wait(&second_log, |event| matches!(event, Event::Ambient { source: 1, frame } if frame.peds[0].unwrap().id == 11)).await;
+    let (third, third_log) = spawn("Observer", 33);
+    wait(&third_log, |event| matches!(event, Event::Ambient { source: 1, .. })).await;
+    assert!(!third_log.lock().unwrap().iter().any(|event| matches!(event, Event::Ambient { source: 2 | 3, .. })));
+    tokio::task::spawn_blocking(move || first.stop()).await.unwrap();
+    wait(&third_log, |event| *event == Event::AmbientSource(2)).await;
+    wait(&third_log, |event| matches!(event, Event::Ambient { source: 2, frame }
+        if frame.peds[0].unwrap().id == 22 && frame.cars[0].unwrap().id == 122
+            && frame.cars[0].unwrap().occupants[0] == 0x456789abcdef0123)).await;
+    tokio::task::spawn_blocking(move || { second.stop(); third.stop(); }).await.unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn console_doors_reach_connected_clients_and_late_joiners() {
+    let identity = tls::Identity::generate();
+    let opts = server::ServerOptions::default();
+    let (endpoint, status) = server::bind_server_with_status(
+        "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+    ).unwrap();
+    let handle = server::new_handle(opts, status, None);
+    tokio::spawn(server::serve_hub(endpoint.clone(), handle.clone(), |_| {}));
+    let spawn = |name: &str| {
+        let config = Config {
+            server: endpoint.local_addr().unwrap().to_string(),
+            fingerprint: Some(identity.fingerprint()),
+            name: name.into(),
+            ..Default::default()
+        };
+        let (log, callback) = events();
+        let client = client::spawn(config, Box::new(|| None), Box::new(callback)).unwrap();
+        (client, log)
+    };
+    let wait = |log: Arc<Mutex<Vec<Event>>>, expected: Event| async move {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !log.lock().unwrap().contains(&expected) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("missing event {expected:?}"));
+    };
+    assert_eq!(handle.set_door(1, false), Ok(0));
+    let (first, first_log) = spawn("Alice");
+    wait(first_log.clone(), Event::Door { hash: 1, open: false }).await;
+    assert_eq!(handle.set_door(1, true), Ok(1));
+    wait(first_log, Event::Door { hash: 1, open: true }).await;
+
+    let (late, late_log) = spawn("Bob");
+    wait(late_log.clone(), Event::Door { hash: 1, open: true }).await;
+    assert!(!late_log.lock().unwrap().contains(&Event::Door { hash: 1, open: false }));
+    assert!(handle.set_door(0, false).is_err());
+    for hash in 2..=larp_online_net::proto::MAX_MANAGED_DOORS as u64 {
+        assert_eq!(handle.set_door(hash, false), Ok(2));
+    }
+    assert!(handle.set_door(100, true).is_err());
+    assert_eq!(handle.set_door(1, false), Ok(2));
+    wait(late_log, Event::Door { hash: 1, open: false }).await;
+    tokio::task::spawn_blocking(move || { first.stop(); late.stop(); }).await.unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn street_race_scores_ordered_checkpoints_and_reports_finish_and_dnf() {
+    let identity = tls::Identity::generate();
+    let course = larp_online_net::race::Course::parse("Circuit\n0 0 0 3\n0 15 0 3\n0 35 0 3").unwrap();
+    let opts = server::ServerOptions { race_course: Some(course), ..Default::default() };
+    let (endpoint, status) = server::bind_server_with_status(
+        "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+    ).unwrap();
+    let handle = server::new_handle(opts, status, None);
+    tokio::spawn(server::serve_hub(endpoint.clone(), handle, |_| {}));
+    let cfg = |name: &str| Config {
+        server: endpoint.local_addr().unwrap().to_string(),
+        fingerprint: Some(identity.fingerprint()),
+        name: name.into(),
+        ..Default::default()
+    };
+    let spawn_driver = |name, id, position: Arc<Mutex<[f32; 3]>>| {
+        let (log, callback) = events();
+        let client = client::spawn(cfg(name), Box::new(move || {
+            let position = *position.lock().unwrap();
+            Some(LocalState {
+                position,
+                health: 100.0,
+                vehicle: Some(VehicleState {
+                    id, model: 1, seat: 0, position,
+                    quat: [0.0, 0.0, 0.0, 1.0], velocity: [0.0; 3],
+                }),
+                ..Default::default()
+            })
+        }), Box::new(callback)).unwrap();
+        (client, log)
+    };
+    let a_at = Arc::new(Mutex::new([0.0; 3]));
+    let (a, a_log) = spawn_driver("Alice", 11, a_at.clone());
+    let (b, b_log) = spawn_driver("Bob", 12, Arc::new(Mutex::new([1.0, 0.0, 0.0])));
+    let wait = |log: Arc<Mutex<Vec<Event>>>, message: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(7), async {
+            loop {
+                if log.lock().unwrap().iter().any(|event| {
+                    matches!(event, Event::Chat { id: 0, name, text } if name == "race" && text.contains(message))
+                }) { break; }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("expected race notice {message:?}"));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while [&a_log, &b_log].iter().any(|log| !log.lock().unwrap().iter().any(|event| matches!(event, Event::Connected { .. }))) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.unwrap();
+
+    a.send_chat("/race join").unwrap();
+    b.send_chat("/race join").unwrap();
+    wait(a_log.clone(), "Joined").await;
+    wait(b_log.clone(), "Joined").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.send_chat("/race start").unwrap();
+    wait(b_log.clone(), "starts in 5 seconds").await;
+    wait(a_log.clone(), "Go!").await;
+    wait(a_log.clone(), "Checkpoint 1/2").await;
+
+    *a_at.lock().unwrap() = [0.0, 35.0, 0.0];
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!a_log.lock().unwrap().iter().any(|e| matches!(e, Event::Chat { text, .. } if text.contains("finished in"))));
+    *a_at.lock().unwrap() = [0.0, 15.0, 0.0];
+    wait(a_log.clone(), "Checkpoint 2/2").await;
+    *a_at.lock().unwrap() = [0.0, 35.0, 0.0];
+    wait(b_log.clone(), "finished in").await;
+    b.send_chat("/race leave").unwrap();
+    wait(a_log.clone(), "Race ended").await;
+    a.send_chat("/race results").unwrap();
+    wait(a_log.clone(), "1. Alice").await;
+    wait(a_log.clone(), "DNF").await;
+
+    tokio::task::spawn_blocking(move || { a.stop(); b.stop(); }).await.unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn coop_mission_advances_the_whole_party_and_fails_when_a_member_disconnects() {
+    let identity = tls::Identity::generate();
+    let mission_plan = larp_online_net::mission::MissionPlan::parse(
+        "Harbor patrol\nPier | -2 -2 -2 2 2 2\nWarehouse | 18 -2 -2 22 2 2",
+    ).unwrap();
+    let opts = server::ServerOptions { mission_plan: Some(mission_plan), ..Default::default() };
+    let (endpoint, status) = server::bind_server_with_status(
+        "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+    ).unwrap();
+    let handle = server::new_handle(opts, status, None);
+    tokio::spawn(server::serve_hub(endpoint.clone(), handle, |_| {}));
+    let spawn_player = |name: &str, x: f32| {
+        let position = Arc::new(Mutex::new([x, 0.0, 0.0]));
+        let sample = position.clone();
+        let (log, callback) = events();
+        let player = client::spawn(Config {
+            server: endpoint.local_addr().unwrap().to_string(),
+            fingerprint: Some(identity.fingerprint()),
+            name: name.into(),
+            ..Default::default()
+        }, Box::new(move || Some(LocalState {
+            position: *sample.lock().unwrap(),
+            health: 100.0,
+            ..Default::default()
+        })), Box::new(callback)).unwrap();
+        (player, log, position)
+    };
+    let (a, a_log, a_at) = spawn_player("Alice", 0.0);
+    let (b, b_log, b_at) = spawn_player("Bob", 20.0);
+    let has = |log: &Arc<Mutex<Vec<Event>>>, message: &str| log.lock().unwrap().iter().any(|event| {
+        matches!(event, Event::Chat { id: 0, name, text } if name == "mission" && text.contains(message))
+    });
+    let wait = |log: Arc<Mutex<Vec<Event>>>, message: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !has(&log, message) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("expected mission notice {message:?}"));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while [&a_log, &b_log].iter().any(|log| !log.lock().unwrap().iter().any(|event| matches!(event, Event::Connected { .. }))) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.unwrap();
+
+    a.send_chat("/mission join").unwrap();
+    wait(a_log.clone(), "Joined").await;
+    a.send_chat("/mission start").unwrap();
+    wait(a_log.clone(), "at least one other player first").await;
+    b.send_chat("/mission join").unwrap();
+    wait(b_log.clone(), "Joined").await;
+    a.send_chat("/mission start").unwrap();
+    wait(a_log.clone(), "Objective 1/2").await;
+    wait(b_log.clone(), "Objective 1/2").await;
+    tokio::time::sleep(Duration::from_millis(3250)).await;
+    assert!(!has(&a_log, "Objective 2/2"));
+    *b_at.lock().unwrap() = [0.0; 3];
+    wait(a_log.clone(), "Objective 2/2").await;
+    *a_at.lock().unwrap() = [20.0, 0.0, 0.0];
+    *b_at.lock().unwrap() = [20.0, 0.0, 0.0];
+    wait(b_log.clone(), "completed in").await;
+    a_log.lock().unwrap().clear();
+    b_log.lock().unwrap().clear();
+    a.send_chat("/mission result").unwrap();
+    wait(a_log.clone(), "completed in").await;
+
+    a.send_chat("/mission join").unwrap();
+    b.send_chat("/mission join").unwrap();
+    wait(a_log.clone(), "Joined").await;
+    wait(b_log.clone(), "Joined").await;
+    a.send_chat("/mission start").unwrap();
+    wait(a_log.clone(), "Objective 1/2").await;
+    tokio::task::spawn_blocking(move || b.stop()).await.unwrap();
+    wait(a_log.clone(), "failed. A party member left").await;
+    tokio::task::spawn_blocking(move || a.stop()).await.unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn checkpoint_survives_restart_and_is_bound_to_the_profile_key() {
+    let directory = std::env::temp_dir().join(format!(
+        "larp-profile-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let identity = tls::Identity::generate();
+    let opts = server::ServerOptions { profile_directory: Some(directory.clone()), ..Default::default() };
+    let listen = || {
+        let (endpoint, status) = server::bind_server_with_status(
+            "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+        ).unwrap();
+        let handle = server::new_handle(opts.clone(), status, None);
+        tokio::spawn(server::serve_hub(endpoint.clone(), handle.clone(), |_| {}));
+        (endpoint, handle)
+    };
+    let config = |endpoint: &quinn::Endpoint, name: &str, key: &str| Config {
+        server: endpoint.local_addr().unwrap().to_string(),
+        name: name.into(),
+        fingerprint: Some(identity.fingerprint()),
+        profile_key: larp_online_net::profile::Key::parse(key),
+        ..Default::default()
+    };
+    let wait_until = |check: Box<dyn Fn() -> bool>| async move {
+        tokio::time::timeout(Duration::from_secs(3), async move {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("expected server state did not arrive");
+    };
+
+    let key = "7e".repeat(32);
+    let (endpoint, handle) = listen();
+    let (watch_log, watch_event) = events();
+    let watcher = client::spawn(config(&endpoint, "Guest", ""), Box::new(|| None), Box::new(watch_event)).unwrap();
+    let position = [-1200.0, 2100.0, 12.5];
+    let player = client::spawn(config(&endpoint, "First name", &key), Box::new(move || Some(LocalState {
+        position, health: 100.0, save_checkpoint: true, ..Default::default()
+    })), Box::new(|_| {})).unwrap();
+    wait_until(Box::new({
+        let watch_log = watch_log.clone();
+        move || watch_log.lock().unwrap().iter().any(|e| matches!(e, Event::Peer { state, .. } if state.position == position))
+    })).await;
+
+    let duplicate = client::session(&config(&endpoint, "Second name", &key), &|| None, &|_| {}).await;
+    assert!(duplicate.contains("already connected"), "{duplicate}");
+    tokio::task::spawn_blocking(move || { player.stop(); watcher.stop(); }).await.unwrap();
+    wait_until(Box::new(move || handle.status().players == 0)).await;
+    endpoint.close(0u32.into(), b"restart");
+
+    let saved_record = std::fs::read_dir(&directory).unwrap().next().unwrap().unwrap().path();
+    let saved_bytes = std::fs::read(&saved_record).unwrap();
+    let (endpoint, handle) = listen();
+    let (resumed, resume_event) = events();
+    let unsaved_position = [-50.0, 40.0, 3.5];
+    let player = client::spawn(config(&endpoint, "Renamed player", &key), Box::new(move || Some(LocalState {
+        position: unsaved_position, health: 100.0, save_checkpoint: false, ..Default::default()
+    })), Box::new(resume_event)).unwrap();
+    wait_until(Box::new(move || resumed.lock().unwrap().contains(&Event::ProfilePosition(position)))).await;
+    let (different, different_event) = events();
+    let other = client::spawn(config(&endpoint, "First name", &"47".repeat(32)), Box::new(|| None), Box::new(different_event)).unwrap();
+    wait_until(Box::new({
+        let different = different.clone();
+        move || different.lock().unwrap().iter().any(|e| matches!(e, Event::Peer { state, .. } if state.position == unsaved_position))
+    })).await;
+    tokio::task::spawn_blocking(move || { other.stop(); player.stop(); }).await.unwrap();
+    assert!(!different.lock().unwrap().iter().any(|e| matches!(e, Event::ProfilePosition(_))));
+    wait_until(Box::new(move || handle.status().players == 0)).await;
+    assert_eq!(std::fs::read(saved_record).unwrap(), saved_bytes);
+    endpoint.close(0u32.into(), b"done");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn two_clients_see_each_other() {
     let identity = tls::Identity::generate();
     let fingerprint = identity.fingerprint();
@@ -24,7 +408,7 @@ async fn two_clients_see_each_other() {
     let addr = endpoint.local_addr().unwrap();
     tokio::spawn(server::serve(endpoint.clone(), |_| {}));
 
-    let config = |name: &str, pin: Option<String>| Config { server: addr.to_string(), name: name.into(), fingerprint: pin, password: None };
+    let config = |name: &str, pin: Option<String>| Config { server: addr.to_string(), name: name.into(), fingerprint: pin, password: None, profile_key: None };
     let (a_log, a_events) = events();
     let (b_log, b_events) = events();
     let a = config("alice", Some(fingerprint.clone()));
@@ -38,10 +422,12 @@ async fn two_clients_see_each_other() {
             &|| Some(LocalState {
                 position: [-7.5, 8.5, 9.0],
                 heading: 1.0,
-                model: Some(0x9876),
+                model: Some(0xfedc_ba98_7654_3210),
                 weapon: larp_online_net::proto::UNARMED_HASH,
                 health: 120.0,
                 combat_flags: 0,
+                save_checkpoint: false,
+                ambient: None,
                 vehicle: Some(VehicleState {
                     id: 0x20001,
                     model: 0xb001d04,
@@ -73,6 +459,7 @@ async fn two_clients_see_each_other() {
         log.iter().filter(|e| matches!(e, Event::Peer { id, state } if *id == from && state.position == pos)).count()
     };
     assert!(a_log.iter().any(|e| matches!(e, Event::Peer { id, state } if *id == b_id && state.vehicle.is_some())), "alice got bob's vehicle state");
+    assert!(a_log.iter().any(|e| matches!(e, Event::Peer { id, state } if *id == b_id && state.model == Some(0xfedc_ba98_7654_3210))), "alice got bob's complete asset hash");
     assert!(got(&b_log, a_id, [1.5, 2.5, 3.0]) >= 3, "bob got alice's states");
     assert!(a_log.contains(&Event::Left { id: b_id }), "alice saw bob leave");
 }
@@ -84,7 +471,7 @@ async fn wrong_pin_is_refused() {
     let addr = endpoint.local_addr().unwrap();
     tokio::spawn(server::serve(endpoint.clone(), |_| {}));
     let (log, ev) = events();
-    let config = Config { server: addr.to_string(), name: "x".into(), fingerprint: Some("00".repeat(32)), password: None };
+    let config = Config { server: addr.to_string(), name: "x".into(), fingerprint: Some("00".repeat(32)), password: None, profile_key: None };
     let why = client::session(&config, &|| None, &ev).await;
     assert!(why.starts_with("connect:"), "{why}");
     assert!(!log.lock().unwrap().iter().any(|e| matches!(e, Event::Connected { .. })));
@@ -99,7 +486,7 @@ async fn chat_is_ordered_and_attributed_by_the_relay() {
         server: endpoint.local_addr().unwrap().to_string(),
         name: name.into(),
         fingerprint: Some(identity.fingerprint()),
-        password: None,
+        password: None, profile_key: None,
     };
     tokio::spawn(server::serve(endpoint.clone(), |_| {}));
     let (a_log, a_events) = events();
@@ -144,14 +531,14 @@ async fn chat_is_ordered_and_attributed_by_the_relay() {
 }
 
 #[tokio::test]
-async fn secret_discoveries_are_relayed_with_sender_id() {
+async fn secret_discoveries_acknowledge_retries_without_duplicate_peer_notifications() {
     let identity = tls::Identity::generate();
     let endpoint = quinn::Endpoint::server(identity.server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
     let config = |name: &str| Config {
         server: endpoint.local_addr().unwrap().to_string(),
         name: name.into(),
         fingerprint: Some(identity.fingerprint()),
-        password: None,
+        password: None, profile_key: None,
     };
     tokio::spawn(server::serve(endpoint.clone(), |_| {}));
     let (a_log, a_events) = events();
@@ -170,11 +557,17 @@ async fn secret_discoveries_are_relayed_with_sender_id() {
         };
         assert!(a.send_secret(0).is_err());
         a.send_secret(0xe36c_bedd).unwrap();
+        a.send_secret(0xe36c_bedd).unwrap();
+        a.send_chat("zone reports done").unwrap();
         loop {
-            let received = |log: &Mutex<Vec<Event>>| log.lock().unwrap().iter()
-                .any(|e| *e == Event::SecretFound { id: alice_id, zone: 0xe36c_bedd });
-            if received(&a_log) && received(&b_log) {
-                return true;
+            let results = |log: &Mutex<Vec<Event>>| {
+                let events = log.lock().unwrap();
+                let done = events.iter().any(|event| matches!(event, Event::Chat { text, .. } if text == "zone reports done"));
+                let count = events.iter().filter(|e| **e == Event::SecretFound { id: alice_id, zone: 0xe36c_bedd }).count();
+                (done, count)
+            };
+            if let ((true, sent), (true, received)) = (results(&a_log), results(&b_log)) {
+                return (sent, received);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -185,7 +578,7 @@ async fn secret_discoveries_are_relayed_with_sender_id() {
         b.stop();
     }).await.unwrap();
     endpoint.close(0u32.into(), b"done");
-    assert_eq!(outcome.ok(), Some(true), "secret event did not reach both clients");
+    assert_eq!(outcome.ok(), Some((2, 1)), "sender should get both acknowledgments, peer should get only one report");
 }
 
 #[tokio::test]
@@ -223,7 +616,7 @@ async fn fragmented_join_survives_movement_updates() {
         server: endpoint.local_addr().unwrap().to_string(),
         name: "local".into(),
         fingerprint: Some(identity.fingerprint()),
-        password: None,
+        password: None, profile_key: None,
     };
     let relay = endpoint.clone();
     let relay_task = tokio::spawn(async move {
@@ -275,7 +668,7 @@ async fn fragmented_join_survives_movement_updates() {
 #[tokio::test]
 async fn stopping_during_handshake_is_prompt() {
     let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let config = Config { server: relay.local_addr().unwrap().to_string(), name: "local".into(), fingerprint: None, password: None };
+    let config = Config { server: relay.local_addr().unwrap().to_string(), name: "local".into(), fingerprint: None, password: None, profile_key: None };
     let stop = AtomicBool::new(false);
     let attempt = client::session_until(&config, &|| None, &|_| {}, &stop);
     tokio::pin!(attempt);
@@ -302,7 +695,7 @@ async fn stopping_before_welcome_is_prompt() {
         server: endpoint.local_addr().unwrap().to_string(),
         name: "local".into(),
         fingerprint: Some(identity.fingerprint()),
-        password: None,
+        password: None, profile_key: None,
     };
     let (log, report) = events();
     let client = client::spawn(config, Box::new(|| None), Box::new(report)).unwrap();
@@ -332,7 +725,7 @@ fn stopping_a_client_tells_the_others() {
     });
     let addr = endpoint.local_addr().unwrap();
     rt.spawn(server::serve(endpoint.clone(), |_| {}));
-    let config = |name: &str| Config { server: addr.to_string(), name: name.into(), fingerprint: None, password: None };
+    let config = |name: &str| Config { server: addr.to_string(), name: name.into(), fingerprint: None, password: None, profile_key: None };
     let (a_log, a_events) = events();
     let a = client::spawn(config("a"), Box::new(|| Some(LocalState { position: [1.0, 2.0, 3.0], ..Default::default() })), Box::new(a_events)).unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -359,7 +752,7 @@ fn world_state_syncs_and_persists_for_joiners() {
     });
     let addr = endpoint.local_addr().unwrap();
     rt.spawn(server::serve(endpoint.clone(), |_| {}));
-    let config = |name: &str| Config { server: addr.to_string(), name: name.into(), fingerprint: None, password: None };
+    let config = |name: &str| Config { server: addr.to_string(), name: name.into(), fingerprint: None, password: None, profile_key: None };
 
     let (a_log, a_events) = events();
     let a = client::spawn(config("a"), Box::new(|| None), Box::new(a_events)).unwrap();
@@ -394,7 +787,7 @@ fn server_validates_hits_and_sets_damage() {
     });
     let addr = endpoint.local_addr().unwrap();
     rt.spawn(server::serve(endpoint.clone(), |_| {}));
-    let config = |name: &str| Config { server: addr.to_string(), name: name.into(), fingerprint: None, password: None };
+    let config = |name: &str| Config { server: addr.to_string(), name: name.into(), fingerprint: None, password: None, profile_key: None };
 
     let (a_log, a_events) = events();
     let (b_log, b_events) = events();
@@ -517,7 +910,7 @@ fn relay_forwards_opaque_quic_with_pinned_fingerprint_and_status_probe() {
         server: invite.clone(),
         name: name.into(),
         fingerprint: None,
-        password: None,
+        password: None, profile_key: None,
     };
     let (a_log, a_events) = events();
     let (b_log, b_events) = events();
@@ -582,7 +975,7 @@ fn password_whitelist_no_pvp_and_kick_are_enforced() {
     // Wrong password rejected.
     let (bad_pw_log, bad_pw_ev) = events();
     let why_pw = rt.block_on(client::session(
-        &Config { server: addr.to_string(), name: "alice".into(), fingerprint: None, password: Some("wrong".into()) },
+        &Config { server: addr.to_string(), name: "alice".into(), fingerprint: None, password: Some("wrong".into()), profile_key: None },
         &|| None,
         &bad_pw_ev,
     ));
@@ -592,7 +985,7 @@ fn password_whitelist_no_pvp_and_kick_are_enforced() {
     // Non-whitelisted name rejected even with right password.
     let (_, wl_ev) = events();
     let why_wl = rt.block_on(client::session(
-        &Config { server: addr.to_string(), name: "charlie".into(), fingerprint: None, password: Some("vice-secret".into()) },
+        &Config { server: addr.to_string(), name: "charlie".into(), fingerprint: None, password: Some("vice-secret".into()), profile_key: None },
         &|| None,
         &wl_ev,
     ));
@@ -602,12 +995,12 @@ fn password_whitelist_no_pvp_and_kick_are_enforced() {
     let (a_log, a_ev) = events();
     let (b_log, b_ev) = events();
     let a = client::spawn(
-        Config { server: addr.to_string(), name: "Alice".into(), fingerprint: None, password: Some("vice-secret".into()) },
+        Config { server: addr.to_string(), name: "Alice".into(), fingerprint: None, password: Some("vice-secret".into()), profile_key: None },
         Box::new(|| Some(LocalState { weapon: 0x1b06_d571, health: 100.0, ..Default::default() })),
         Box::new(a_ev),
     ).unwrap();
     let b = client::spawn(
-        Config { server: addr.to_string(), name: "Bob".into(), fingerprint: None, password: Some("vice-secret".into()) },
+        Config { server: addr.to_string(), name: "Bob".into(), fingerprint: None, password: Some("vice-secret".into()), profile_key: None },
         Box::new(|| Some(LocalState { position: [0.0, 10.0, 0.0], health: 100.0, ..Default::default() })),
         Box::new(b_ev),
     ).unwrap();

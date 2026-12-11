@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_online_net::proto::MAX_SECRET_ZONES;
+
 const MAX_FILE_BYTES: u64 = 1_048_576;
-const MAX_ZONES: usize = 512;
 const REPORT_RETRY: Duration = Duration::from_secs(1);
+const REPORT_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, PartialEq)]
 struct SecretZone {
@@ -31,8 +33,9 @@ struct Tracker {
     zones: Vec<SecretZone>,
     announced: HashSet<u32>,
     reported: HashSet<u32>,
-    last_report_attempt: HashMap<u32, Instant>,
-    remote_discoveries: HashSet<(u16, u32)>,
+    pending: HashMap<u32, Option<Instant>>,
+    last_send: Option<Instant>,
+    remote_discoveries: HashMap<u16, HashSet<u32>>,
 }
 
 impl Tracker {
@@ -41,38 +44,51 @@ impl Tracker {
         position: [f32; 3],
         online: bool,
         now: Instant,
-    ) -> (Vec<(u32, String)>, Vec<u32>) {
+    ) -> (Vec<(u32, String)>, Option<u32>) {
         let mut announce = Vec::new();
-        let mut report = Vec::new();
-        for index in 0..self.zones.len() {
-            let zone = &self.zones[index];
+        for zone in &self.zones {
             if !zone.contains(position) {
                 continue;
             }
-            let (id, name) = (zone.id, zone.name.clone());
+            let id = zone.id;
             if self.announced.insert(id) {
-                announce.push((id, name));
+                announce.push((id, zone.name.clone()));
             }
-            if online
-                && !self.reported.contains(&id)
-                && self
-                    .last_report_attempt
-                    .get(&id)
-                    .is_none_or(|last| now.duration_since(*last) >= REPORT_RETRY)
-            {
-                self.last_report_attempt.insert(id, now);
-                report.push(id);
+            if online && !self.reported.contains(&id) {
+                self.pending.entry(id).or_insert(None);
             }
         }
+        let report = if online && self.last_send.is_none_or(|sent| now.duration_since(sent) >= REPORT_INTERVAL) {
+            self.pending.iter_mut()
+                .filter(|(_, sent)| sent.is_none_or(|at| now.duration_since(at) >= REPORT_RETRY))
+                .min_by_key(|(id, sent)| (**sent, **id))
+                .map(|(&id, sent)| {
+                    *sent = Some(now);
+                    self.last_send = Some(now);
+                    id
+                })
+        } else {
+            None
+        };
         (announce, report)
     }
 
     fn mark_reported(&mut self, zone: u32) {
-        self.reported.insert(zone);
+        if self.pending.remove(&zone).is_some() {
+            self.reported.insert(zone);
+        }
     }
 
     fn mark_remote_discovery(&mut self, player: u16, zone: u32) -> bool {
-        self.remote_discoveries.insert((player, zone))
+        let zones = self.remote_discoveries.entry(player).or_default();
+        zones.len() < MAX_SECRET_ZONES && zones.insert(zone)
+    }
+
+    fn reset_session(&mut self) {
+        self.reported.clear();
+        self.pending.clear();
+        self.last_send = None;
+        self.remote_discoveries.clear();
     }
 }
 
@@ -107,9 +123,7 @@ pub fn init(mod_dir: &Path, source: Option<&str>) {
     let mut state = tracker().lock().unwrap_or_else(|e| e.into_inner());
     state.zones = zones;
     state.announced.clear();
-    state.reported.clear();
-    state.last_report_attempt.clear();
-    state.remote_discoveries.clear();
+    state.reset_session();
 }
 
 fn load_zones(path: &Path) -> Result<Vec<SecretZone>, String> {
@@ -212,8 +226,8 @@ fn parse_tsv(text: &str) -> Result<Vec<SecretZone>, String> {
             .take(64)
             .collect();
         zones.push(SecretZone { id, name, min, max });
-        if zones.len() > MAX_ZONES {
-            return Err(format!("more than {MAX_ZONES} zones"));
+        if zones.len() > MAX_SECRET_ZONES {
+            return Err(format!("more than {MAX_SECRET_ZONES} zones"));
         }
     }
     Ok(zones)
@@ -223,7 +237,8 @@ pub fn on_tick(position: [f32; 3], online: bool) {
     let Ok(mut state) = tracker().try_lock() else {
         return;
     };
-    let (announce, report) = state.observe(position, online, Instant::now());
+    let connected = online && crate::online::my_id() != 0;
+    let (announce, report) = state.observe(position, connected, Instant::now());
     drop(state);
     for (id, name) in announce {
         let name = if name.is_empty() {
@@ -231,16 +246,23 @@ pub fn on_tick(position: [f32; 3], online: bool) {
         } else {
             name
         };
-        crate::overlay::push_notice(&format!("Secret discovered: {name}"));
+        crate::overlay::push_notice(&format!("Entered secret region: {name}"));
     }
-    for id in report {
-        if crate::online::send_secret(id) {
-            tracker()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark_reported(id);
-        }
+    if let Some(id) = report {
+        crate::online::send_secret(id);
     }
+}
+
+pub fn on_confirmed(zone: u32) {
+    tracker().lock().unwrap_or_else(|e| e.into_inner()).mark_reported(zone);
+}
+
+pub fn on_disconnected() {
+    tracker().lock().unwrap_or_else(|e| e.into_inner()).reset_session();
+}
+
+pub fn on_peer_left(player: u16) {
+    tracker().lock().unwrap_or_else(|e| e.into_inner()).remote_discoveries.remove(&player);
 }
 
 pub fn on_remote_found(player: u16, zone_id: u32) {
@@ -257,7 +279,7 @@ pub fn on_remote_found(player: u16, zone_id: u32) {
         .map(str::to_owned)
         .unwrap_or_else(|| format!("0x{zone_id:08X}"));
     drop(state);
-    crate::overlay::push_notice(&format!("Player #{player} discovered: {name}"));
+    crate::overlay::push_notice(&format!("Player #{player} entered secret region: {name}"));
 }
 
 fn resolve_source(mod_dir: &Path, source: &str) -> PathBuf {
@@ -319,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn announces_once_and_retries_unqueued_online_reports() {
+    fn announces_once_and_retries_after_leaving_the_region_until_confirmed() {
         let zone = parse_tsv(TSV).unwrap().remove(0);
         let mut tracker = Tracker {
             zones: vec![zone],
@@ -328,24 +350,29 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             tracker.observe([0.0, 0.0, 0.0], false, start),
-            (vec![(0x1234_5678, "hidden room".into())], vec![])
+            (vec![(0x1234_5678, "hidden room".into())], None)
         );
         assert_eq!(
             tracker.observe([0.0, 0.0, 0.0], true, start),
-            (vec![], vec![0x1234_5678])
+            (vec![], Some(0x1234_5678))
         );
         assert_eq!(
             tracker.observe([0.0, 0.0, 0.0], true, start + Duration::from_millis(500)),
-            (vec![], vec![])
+            (vec![], None)
         );
         assert_eq!(
-            tracker.observe([0.0, 0.0, 0.0], true, start + REPORT_RETRY),
-            (vec![], vec![0x1234_5678])
+            tracker.observe([99.0, 99.0, 0.0], true, start + REPORT_RETRY),
+            (vec![], Some(0x1234_5678))
         );
         tracker.mark_reported(0x1234_5678);
         assert_eq!(
             tracker.observe([0.0, 0.0, 0.0], true, start + REPORT_RETRY * 2),
-            (vec![], vec![])
+            (vec![], None)
+        );
+        tracker.reset_session();
+        assert_eq!(
+            tracker.observe([0.0, 0.0, 0.0], true, start + REPORT_RETRY * 3),
+            (vec![], Some(0x1234_5678))
         );
     }
 

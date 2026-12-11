@@ -38,13 +38,20 @@ pub enum Command {
     SpawnPed,
     DespawnPed,
     Vehs,
+    PopulationScanCompare,
     SpawnVeh(Option<u32>),
     DespawnVeh,
     SeatMe(u32),
+    SeatNetworkVehicle(u32, u8),
     SeatPed(u32),
     Unseat,
     Clock(u32, u32),
     Weather(u32),
+    NativeTimer,
+    DoorStatus(Option<u64>),
+    DoorSet(u64, bool),
+    ScriptContext,
+    ArenaStatus,
 }
 
 /// Where a watch goes, resolved when it starts.
@@ -75,6 +82,24 @@ pub fn parse_watch(line: &str) -> Option<(Spot, u64, crate::watch::Kind)> {
 pub fn parse(line: &str) -> Option<Command> {
     let mut words = line.split_whitespace();
     let verb = words.next()?;
+    if verb == "seatnet" {
+        let id = u32::from_str_radix(words.next()?.trim_start_matches("0x"), 16).ok()?;
+        let seat: u8 = words.next()?.parse().ok()?;
+        return (id != 0 && seat <= 15 && words.next().is_none()).then_some(Command::SeatNetworkVehicle(id, seat));
+    }
+    if verb == "door-status" {
+        return match (words.next(), words.next()) {
+            (None, _) => Some(Command::DoorStatus(None)),
+            (Some(hash), None) => u64::from_str_radix(hash.trim_start_matches("0x"), 16).ok()
+                .filter(|&hash| hash != 0).map(|hash| Command::DoorStatus(Some(hash))),
+            _ => None,
+        };
+    }
+    if verb == "door-set" {
+        let hash = u64::from_str_radix(words.next()?.trim_start_matches("0x"), 16).ok()?;
+        let open = match words.next()? { "open" => true, "close" => false, _ => return None };
+        return (hash != 0 && words.next().is_none()).then_some(Command::DoorSet(hash, open));
+    }
     if verb == "spawnveh" {
         return match (words.next(), words.next()) {
             (None, _) => Some(Command::SpawnVeh(None)),
@@ -104,10 +129,14 @@ pub fn parse(line: &str) -> Option<Command> {
         ("spawnped", []) => Some(Command::SpawnPed),
         ("despawnped", []) => Some(Command::DespawnPed),
         ("vehs", []) => Some(Command::Vehs),
+        ("population-scan-compare", []) => Some(Command::PopulationScanCompare),
         ("despawnveh", []) => Some(Command::DespawnVeh),
         ("seatme", [s]) if *s >= 0.0 => Some(Command::SeatMe(*s as u32)),
         ("seatped", [s]) if *s >= 0.0 => Some(Command::SeatPed(*s as u32)),
         ("unseat", []) => Some(Command::Unseat),
+        ("native-timer", []) => Some(Command::NativeTimer),
+        ("script-context", []) => Some(Command::ScriptContext),
+        ("arena-status", []) => Some(Command::ArenaStatus),
         ("clock", [h, m]) if (0.0..24.0).contains(h) && (0.0..60.0).contains(m) => Some(Command::Clock(*h as u32, *m as u32)),
         _ => None,
     }
@@ -145,6 +174,10 @@ type SetMatrix = unsafe extern "system" fn(u64, *const u8);
 type CreatePedFn = unsafe extern "system" fn(*const u8, u32, *const f32, *const f32) -> u64;
 type SetPedTypeFn = unsafe extern "system" fn(u64, u32);
 type SetCompPosFn = unsafe extern "system" fn(u64, *const f32);
+type AssetLookupFn = unsafe extern "system" fn(u64, *mut u32, u8) -> u64;
+static ASSET_LOOKUP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+#[repr(C, align(16))]
+struct AlignedPos([f32; 4]);
 type DeletePedFn = unsafe extern "system" fn(u64);
 type CreateVehFn = unsafe extern "system" fn(*const u8) -> u64;
 type VehDescCtorFn = unsafe extern "system" fn(*mut u8) -> u64;
@@ -199,6 +232,12 @@ pub(crate) fn check_fn(base: u64, rva: u64, expected: &[u8], slot: &std::sync::O
 
 /// Checks and keeps the engine's set-matrix and spawn functions.
 pub fn init(base: u64, player: &crate::builds::Player) {
+    check_fn(base, 0x000b_f810, &[
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xc9, 0x74, 0x4b, 0x44, 0x8b, 0x15, 0xb4, 0x64, 0x61,
+        0x07, 0x4d, 0x85, 0xd2, 0x74, 0x3f, 0x49, 0x89, 0xd1, 0x48, 0x89, 0xc8, 0x31, 0xd2, 0x49,
+        0xf7, 0xf2, 0x4c, 0x8d, 0x15, 0x99, 0x64, 0x61, 0x07, 0x48, 0x6b, 0xd2, 0x58, 0x42, 0x8b,
+        0x44, 0x12, 0x0c, 0x48, 0x85, 0xc0,
+    ], &ASSET_LOOKUP, "model-asset-lookup");
     check_fn(base, player.set_matrix, player.set_matrix_entry, &SET_MATRIX, "set-matrix");
     check_fn(base, player.create_ped, player.create_ped_entry, &CREATE_PED, "create-ped");
     check_fn(base, player.set_ped_type, player.set_ped_type_entry, &SET_PED_TYPE, "set-ped-type");
@@ -266,7 +305,7 @@ fn ped_model_matches(model: u64, token: u32, [slots, stride, occupancy]: [u64; 3
         && read::<1>(model + 0x84).is_some_and(|[flags]| flags & 8 != 0)
 }
 
-fn loaded_ped_model(token: u32) -> Option<u32> {
+fn registered_model(token: u32) -> Option<u64> {
     use crate::player::{qword, read};
 
     let &[slots_g, stride_g, bitmap_g] = MODEL_TABLE.get()?;
@@ -283,7 +322,56 @@ fn loaded_ped_model(token: u32) -> Option<u32> {
         return None;
     }
     let model = qword(slots.checked_add(stride.checked_mul(index)?)?).filter(|&p| p != 0)?;
-    ped_model_matches(model, token, [slots_g, stride_g, bitmap_g]).then_some(token)
+    (read::<4>(model + 0x5c) == Some(token.to_le_bytes())).then_some(model)
+}
+
+pub(crate) fn loaded_ped_model(token: u32) -> Option<u32> {
+    let model = registered_model(token)?;
+    crate::player::read::<1>(model + 0x84).is_some_and(|[flags]| flags & 8 != 0).then_some(token)
+}
+
+/// Resolves the asset hash for a registered ped even when the factory cannot use it yet.
+pub(crate) fn ped_asset_hash(token: u32) -> Option<u64> {
+    let model = registered_model(token)?;
+    model_asset_hash(model, 6)
+}
+
+/// Resolves a peer's asset hash to this game's current registry token on the game tick.
+pub(crate) fn ped_token_for_asset(hash: u64) -> Option<u32> {
+    model_token_for_asset(hash, 6)
+}
+
+fn model_asset_hash(model: u64, kind: u8) -> Option<u64> {
+    if crate::player::read::<1>(model + 0x99)?[0] & 7 != kind {
+        return None;
+    }
+    crate::player::qword(model + 0x60).filter(|&hash| hash != 0)
+}
+
+fn model_token_for_asset(hash: u64, kind: u8) -> Option<u32> {
+    let &lookup = ASSET_LOOKUP.get()?;
+    let mut index = 0x003f_ffff;
+    // SAFETY: the lookup is signature-checked, takes an asset hash and writes a token to the out pointer.
+    let model = unsafe { std::mem::transmute::<u64, AssetLookupFn>(lookup)(hash, &mut index, 0) };
+    if model == 0 { return None; }
+    let token = u32::from_le_bytes(crate::player::read::<4>(model + 0x5c)?);
+    (token & 0x003f_ffff == index & 0x003f_ffff
+        && registered_model(token) == Some(model)
+        && model_asset_hash(model, kind) == Some(hash)).then_some(token)
+}
+
+/// This vehicle factory is verified for automobile models.
+fn is_automobile(model: u64) -> bool {
+    crate::player::read::<4>(model + 0x1dc) == Some([0; 4])
+}
+
+pub(crate) fn vehicle_asset_hash(model: u64) -> Option<u64> {
+    model_asset_hash(model, 5)
+}
+
+pub(crate) fn automobile_token_for_asset(hash: u64) -> Option<u32> {
+    let token = model_token_for_asset(hash, 5)?;
+    is_automobile(registered_model(token)?).then_some(token)
 }
 
 fn pool_has_free_slot(global: u64) -> bool {
@@ -340,8 +428,6 @@ pub fn spawn_ped_model_at(model_token: u32, at: [f32; 3], heading: f32) -> Optio
     let flag = 0u8;
     #[repr(C, align(16))]
     struct AlignedMat([f32; 16]);
-    #[repr(C, align(16))]
-    struct AlignedPos([f32; 4]);
     let (s, c) = heading.sin_cos();
     let mat = AlignedMat([
         s, -c, 0.0, 0.0,
@@ -419,27 +505,10 @@ pub(crate) fn first_loaded_veh_model() -> Option<u32> {
 }
 
 pub(crate) fn is_loaded_veh_model(token: u32) -> bool {
-    use crate::player::{qword, read};
-
-    let Some(&[slots_g, stride_g, bitmap_g]) = MODEL_TABLE.get() else { return false };
-    let (Some(slots), Some(stride_b), Some(bitmap)) = (qword(slots_g), read::<4>(stride_g), qword(bitmap_g)) else {
-        return false;
-    };
-    let stride = u64::from(u32::from_le_bytes(stride_b));
-    let idx = u64::from(token & 0x3f_ffff);
-    if stride < 8 || idx >= 8192 * 8 {
-        return false;
-    }
-    let Some([bits]) = read::<1>(bitmap + idx / 8) else { return false };
-    if bits & (1 << (idx % 8)) == 0 {
-        return false;
-    }
-    let Some(model) = qword(slots + idx * stride).filter(|&p| p != 0) else { return false };
-    let [flags] = read::<1>(model + 0x84).unwrap_or([0]);
-    let [kind] = read::<1>(model + 0x99).unwrap_or([0]);
-    let sub = u32::from_le_bytes(read::<4>(model + 0x1dc).unwrap_or([0xff; 4]));
-    let stored = u32::from_le_bytes(read::<4>(model + 0x5c).unwrap_or([0xff; 4]));
-    flags & 8 != 0 && (kind & 7) == 5 && sub == 0 && stored == token
+    let Some(model) = registered_model(token) else { return false };
+    crate::player::read::<1>(model + 0x84).is_some_and(|[flags]| flags & 8 != 0)
+        && vehicle_asset_hash(model).is_some()
+        && is_automobile(model)
 }
 
 pub(crate) fn despawn_vehicle(comp: u64) -> bool {
@@ -581,6 +650,23 @@ pub fn set_matrix(function: u64, ped: u64, to: [f32; 3]) -> bool {
     true
 }
 
+/// Moves a live on-foot ped through its companion's placement routine.
+pub fn move_on_foot(ped: u64, to: [f32; 3]) -> bool {
+    let (Some(&move_companion), Some(companion)) = (SET_COMP_POS.get(), crate::player::qword(ped + 0x48)) else {
+        return false;
+    };
+    if companion == 0 || crate::player::qword(companion + 0x38) != Some(ped)
+        || !crate::vehicle::confirmed_on_foot(ped)
+    {
+        return false;
+    }
+    let pos = AlignedPos([to[0], to[1], to[2], 0.0]);
+    // SAFETY: the routine's entry was verified, the ped points back to its live
+    // companion, the argument is aligned and this runs on the game thread.
+    unsafe { std::mem::transmute::<u64, SetCompPosFn>(move_companion)(companion, pos.0.as_ptr()) };
+    true
+}
+
 /// Sets `e`'s whole matrix through the engine.
 pub fn set_matrix_full(function: u64, e: u64, m: &[u8; 64]) {
     // SAFETY: the engine's own set-matrix, on the game thread, with an
@@ -598,6 +684,26 @@ pub fn on_tick(ped: u64) {
     let Some(position) = crate::player::block(ped) else { return };
     match *state {
         Running::Idle => {}
+        Running::Pending(Command::NativeTimer) => {
+            crate::native::probe_timer();
+            *state = Running::Idle;
+        }
+        Running::Pending(Command::DoorStatus(hash)) => {
+            crate::native::probe_door(hash, None);
+            *state = Running::Idle;
+        }
+        Running::Pending(Command::DoorSet(hash, open)) => {
+            crate::native::probe_door(Some(hash), Some(open));
+            *state = Running::Idle;
+        }
+        Running::Pending(Command::ScriptContext) => {
+            crate::native::probe_script_context(ped);
+            *state = Running::Idle;
+        }
+        Running::Pending(Command::ArenaStatus) => {
+            crate::arena::probe(ped);
+            *state = Running::Idle;
+        }
         Running::Pending(Command::Nudge(d)) => {
             let to = [position[0] + d[0], position[1] + d[1], position[2] + d[2]];
             let ok = write(ped, to);
@@ -658,6 +764,10 @@ pub fn on_tick(ped: u64) {
             *state = Running::Idle;
             log_vehicles_and_models(ped, position);
         }
+        Running::Pending(Command::PopulationScanCompare) => {
+            *state = Running::Idle;
+            crate::puppet::compare_population_scan(ped);
+        }
         Running::Pending(Command::SpawnVeh(model_req)) => {
             *state = Running::Idle;
             let model_idx = model_req.or_else(first_loaded_veh_model);
@@ -713,6 +823,19 @@ pub fn on_tick(ped: u64) {
                 let s44 = if si != 0 { crate::player::read::<4>(si + 0x44 + u64::from(seat) * 4).map(u32::from_le_bytes).unwrap_or(0) } else { 0 };
                 let s84 = if si != 0 { crate::player::read::<4>(si + 0x84 + u64::from(seat) * 4).map(u32::from_le_bytes).unwrap_or(0) } else { 0 };
                 log::line(&format!("test: seatme({seat}) -> in_veh={in_veh:#x} (want {veh_comp:#x}) seat={got_seat} si={si:#x} s44={s44:#x} s84={s84:#x}"));
+            }
+        }
+        Running::Pending(Command::SeatNetworkVehicle(id, seat)) => {
+            *state = Running::Idle;
+            if let Some(vehicle) = crate::vehicle::network_vehicle(id)
+                && let Some(ped_comp) = crate::player::qword(ped + 0x48).filter(|&comp| comp != 0)
+            {
+                crate::vehicle::seat_ped(ped_comp, vehicle, seat);
+                let actual = crate::vehicle::ped_seat_state(ped_comp);
+                let seated = actual == Some((vehicle, i32::from(seat)));
+                log::line(&format!("test: seatnet {id:#010x} seat {seat} -> {seated}"));
+            } else {
+                log::line(&format!("test: seatnet vehicle {id:#010x} unavailable"));
             }
         }
         Running::Pending(Command::SeatPed(seat)) => {
@@ -771,6 +894,10 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
             crate::online::send_chat(message);
             continue;
         }
+        if matches!(line.split_whitespace().next(), Some("race" | "mission")) {
+            crate::online::send_chat(&format!("/{line}"));
+            continue;
+        }
         if let Some(target) = line.strip_prefix("join ") {
             match target.trim().parse::<usize>() {
                 Ok(number) => crate::overlay::join_listed(&dir, number),
@@ -794,7 +921,26 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
                 crate::online::go_story();
                 continue;
             }
+            "checkpoint here" => {
+                crate::online::checkpoint_here();
+                continue;
+            }
+            "script-hash" => {
+                crate::native::request_script_hash();
+                continue;
+            }
+            "script-status" => {
+                crate::native::script_probe_status();
+                continue;
+            }
             _ => {}
+        }
+        if let Some(token) = line.strip_prefix("script-model ") {
+            match u32::from_str_radix(token.trim().trim_start_matches("0x"), 16) {
+                Ok(token) => crate::native::request_script_model(token),
+                Err(_) => log::line("script model: expected a hexadecimal ped factory token"),
+            }
+            continue;
         }
         if let Some((spot, secs, kind)) = parse_watch(line) {
             let addr = match spot {
@@ -877,5 +1023,9 @@ mod tests {
         assert_eq!(parse_watch("watchx title+a845f0 30"), Some((Spot::Title(0xa845f0), 30, Execute)));
         assert_eq!(parse_watch("watch here"), None);
         assert_eq!(parse("nudge a b c"), None);
+        assert_eq!(parse("door-set 0x9abcdef012345678 open"), Some(Command::DoorSet(0x9abc_def0_1234_5678, true)));
+        assert_eq!(parse("door-set 0x9abcdef012345678 close"), Some(Command::DoorSet(0x9abc_def0_1234_5678, false)));
+        assert_eq!(parse("door-set 0 close"), None);
+        assert_eq!(parse("door-set 9abc unlock"), None);
     }
 }

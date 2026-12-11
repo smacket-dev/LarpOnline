@@ -3,7 +3,7 @@
 //! lightweight `LOSTAT?` UDP status probes with zero IP addresses, and relays
 //! snapshots, chat, world state, and combat hits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IoSliceMut;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -18,8 +18,11 @@ use tokio::sync::mpsc;
 
 use crate::browser::{STATUS_REQUEST, ServerStatus, encode_status_packet, is_raw_ip_address};
 use crate::combat::{SHOT_INTERVAL, aimed_target, base_damage_for_weapon};
-use crate::proto::{Control, Datagram, MAX_NAME, PROTOCOL, State, WorldState, read_control, write_control};
+use crate::proto::{Control, Datagram, MAX_MANAGED_DOORS, MAX_NAME, MAX_SECRET_ZONES, PROTOCOL, State, WorldState, read_control, write_control};
 use crate::rate_limit::IpRateLimiter;
+use crate::profile;
+use crate::mission::{Mission, MissionPlan};
+use crate::race::{Course, Notice, Race};
 use crate::relay::RelayHandle;
 
 pub const MAX_PLAYERS: usize = 8;
@@ -27,6 +30,7 @@ const CONTROL_QUEUE: usize = 64;
 const CHAT_INTERVAL: Duration = Duration::from_millis(125);
 const COMBAT_STATE_LIFETIME: Duration = Duration::from_secs(1);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15);
 const HANDSHAKE_BURST: u32 = 12;
 const HANDSHAKE_REFILL_PER_SEC: f64 = 3.0;
 const STATUS_BURST: u32 = 2;
@@ -45,6 +49,11 @@ pub struct ServerOptions {
     pub max_players: usize,
     pub pvp: bool,
     pub max_conns_per_ip: usize,
+    pub profile_directory: Option<std::path::PathBuf>,
+    pub race_course: Option<Course>,
+    pub mission_plan: Option<MissionPlan>,
+    pub shared_pedestrians: bool,
+    pub arenas: Vec<crate::arena::Arena>,
 }
 
 impl Default for ServerOptions {
@@ -60,6 +69,11 @@ impl Default for ServerOptions {
             max_players: MAX_PLAYERS,
             pvp: true,
             max_conns_per_ip: 4,
+            profile_directory: None,
+            race_course: None,
+            mission_plan: None,
+            shared_pedestrians: false,
+            arenas: Vec::new(),
         }
     }
 }
@@ -83,10 +97,16 @@ impl ServerOptions {
 
 /// Refuses unsafe `--public` configurations that would expose the host's IP address.
 pub fn validate_server_options(opts: &ServerOptions) -> Result<(), String> {
+    if opts.arenas.len() > crate::arena::MAX_ARENAS || opts.arenas.iter().any(|arena| !arena.is_valid()) {
+        return Err("invalid configured arenas".into());
+    }
     if opts.max_players == 0 || opts.max_players > MAX_PLAYERS {
         return Err(format!("--max-players must be between 1 and {MAX_PLAYERS}"));
     }
     if opts.public {
+        if opts.profile_directory.is_some() {
+            return Err("persistent profiles currently require a private server".into());
+        }
         if opts.relay.is_none() && opts.tunnel_address.is_none() {
             return Err(
                 "refusing --public without --relay HOST:PORT or --tunnel-address HOST:PORT (would expose your home IP)"
@@ -126,6 +146,8 @@ struct Peer {
     control: mpsc::Sender<Control>,
     latest_state: Option<(State, Instant)>,
     last_hit: Option<Instant>,
+    profile_id: Option<String>,
+    discovered_zones: HashSet<u32>,
 }
 
 impl Peer {
@@ -153,28 +175,67 @@ struct Hub {
     next_id: u16,
     peers: HashMap<u16, Peer>,
     world: Option<WorldState>,
+    doors: BTreeMap<u64, bool>,
     opts: ServerOptions,
     status: Arc<Mutex<ServerStatus>>,
     relay: Option<RelayHandle>,
     active_by_ip: HashMap<IpAddr, usize>,
     rate_limit: IpRateLimiter,
+    race: Option<Race>,
+    mission: Option<Mission>,
+    ambient_source: u16,
+    last_ambient: Option<(u32, Instant)>,
 }
 
 impl Hub {
-    fn new(opts: ServerOptions, status: Arc<Mutex<ServerStatus>>, relay: Option<RelayHandle>) -> Self {
+    fn new(mut opts: ServerOptions, status: Arc<Mutex<ServerStatus>>, relay: Option<RelayHandle>) -> Self {
         let mut s = opts.initial_status();
         s.players = 0;
         *status.lock().unwrap() = s;
+        let race = opts.race_course.take().map(Race::new);
+        let mission = opts.mission_plan.take().map(Mission::new);
         Self {
             next_id: 0,
             peers: HashMap::new(),
             world: None,
+            doors: BTreeMap::new(),
             opts,
             status,
             relay,
             active_by_ip: HashMap::new(),
             rate_limit: IpRateLimiter::new(HANDSHAKE_BURST, HANDSHAKE_REFILL_PER_SEC),
+            race,
+            mission,
+            ambient_source: 0,
+            last_ambient: None,
         }
+    }
+
+    fn activity_notices(&self, activity: &str, notices: Vec<Notice>) {
+        for notice in notices {
+            let frame = Control::Chat { id: 0, name: activity.into(), text: notice.text };
+            if let Some(id) = notice.recipient {
+                if let Some(peer) = self.peers.get(&id) {
+                    peer.send_control(frame);
+                }
+            } else {
+                for peer in self.peers.values() {
+                    peer.send_control(frame.clone());
+                }
+            }
+        }
+    }
+
+    fn assign_ambient_source(&mut self) -> bool {
+        if !self.opts.shared_pedestrians || self.peers.contains_key(&self.ambient_source) {
+            return false;
+        }
+        self.ambient_source = self.peers.keys().copied().min().unwrap_or(0);
+        self.last_ambient = None;
+        for peer in self.peers.values() {
+            peer.send_control(Control::AmbientSource { id: self.ambient_source });
+        }
+        true
     }
 
     fn sync_status(&self) {
@@ -234,6 +295,12 @@ impl Hub {
         if aimed_target(shooter.position, shooter.heading, candidates)? != target {
             return None;
         }
+        if !self.opts.arenas.is_empty() {
+            let victim = self.peers.get(&target)?.combat_state(now)?;
+            if !self.opts.arenas.iter().any(|arena| arena.contains(shooter.position) && arena.contains(victim.position)) {
+                return None;
+            }
+        }
         self.peers.get_mut(&attacker)?.last_hit = Some(now);
         Some(Control::Hit { attacker, target, weapon, amount: base_damage_for_weapon(weapon) })
     }
@@ -268,6 +335,22 @@ impl ServerHandle {
             p.send_control(frame.clone());
         }
         hub.peers.len()
+    }
+
+    /// Sets a door from the host console and retains the requested state for later joins.
+    pub fn set_door(&self, hash: u64, open: bool) -> Result<usize, &'static str> {
+        if hash == 0 {
+            return Err("door hash must be nonzero");
+        }
+        let mut hub = self.hub.lock().unwrap();
+        if hub.doors.len() >= MAX_MANAGED_DOORS && !hub.doors.contains_key(&hash) {
+            return Err("managed door limit reached for this server run");
+        }
+        hub.doors.insert(hash, open);
+        for peer in hub.peers.values() {
+            peer.send_control(Control::Door { hash, open });
+        }
+        Ok(hub.peers.len())
     }
 
     /// Kicks a peer by numeric id (`2`) or exact name (`Alice`). Returns matched count.
@@ -472,7 +555,31 @@ pub async fn serve_hub(
 ) {
     let hub = handle.hub;
     let log = Arc::new(log);
-    while let Some(incoming) = endpoint.accept().await {
+    let activities_enabled = {
+        let hub = hub.lock().unwrap();
+        hub.race.is_some() || hub.mission.is_some()
+    };
+    let mut activity = tokio::time::interval(Duration::from_millis(100));
+    activity.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            _ = activity.tick(), if activities_enabled => {
+                let mut hub = hub.lock().unwrap();
+                let now = Instant::now();
+                if let Some(race) = hub.race.as_mut() {
+                    let notices = race.tick(now);
+                    hub.activity_notices("race", notices);
+                }
+                let Hub { mission, peers, .. } = &mut *hub;
+                if let Some(mission) = mission {
+                    let notices = mission.tick(now, |id| peers.get(&id)?.latest_state);
+                    hub.activity_notices("mission", notices);
+                }
+                continue;
+            }
+        };
+        let Some(incoming) = incoming else { break };
         let from = incoming.remote_address();
         let allowed = hub.lock().unwrap().allow_handshake(from.ip());
         if !allowed {
@@ -534,8 +641,9 @@ async fn player(
         let first = read_control(&mut rx).await?;
         Ok::<_, std::io::Error>((tx, rx, first))
     }).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "waiting for first control frame"))??;
-    let (protocol, name, password) = match first {
-        Control::Hello { protocol, name, password } => (protocol, name, password),
+    let (protocol, name, password, key) = match first {
+        Control::Hello { protocol, name, password } => (protocol, name, password, None),
+        Control::ProfileHello { protocol, name, password, key } => (protocol, name, password, Some(key)),
         Control::DirectoryQuery => {
             let reply = hub.lock().unwrap().directory_status();
             return finish_reply(&mut tx, &reply).await;
@@ -548,35 +656,43 @@ async fn player(
 
     // Join: verify password, whitelist, capacity, then assign id.
     let (control_tx, mut control_rx) = mpsc::channel(CONTROL_QUEUE);
-    let attempt: Result<(u16, String), &'static str> = {
+    let attempt = (|| {
         let mut hub = hub.lock().unwrap();
-        let max_players = hub.opts.normalized_max_players();
         if hub.opts.banned_ips.contains(&from.ip()) {
-            Err("you are banned from this server")
-        } else if let Some(expected) = hub.opts.password.as_ref().filter(|p| !p.is_empty()) {
-            if password != *expected {
-                Err("incorrect server password")
-            } else if !hub.opts.whitelist.is_empty()
-                && !hub.opts.whitelist.contains(&clean_raw_name(&name).to_ascii_lowercase())
-            {
-                Err("name is not on this server's whitelist")
-            } else if hub.peers.len() >= max_players {
-                Err("server is full")
-            } else {
-                Ok(insert_peer(&mut hub, from, &name, conn.clone(), control_tx))
-            }
-        } else if !hub.opts.whitelist.is_empty()
+            return Err("you are banned from this server");
+        }
+        if hub.opts.password.as_ref().is_some_and(|expected| !expected.is_empty() && password != *expected) {
+            return Err("incorrect server password");
+        }
+        if !hub.opts.whitelist.is_empty()
             && !hub.opts.whitelist.contains(&clean_raw_name(&name).to_ascii_lowercase())
         {
-            Err("name is not on this server's whitelist")
-        } else if hub.peers.len() >= max_players {
-            Err("server is full")
-        } else {
-            Ok(insert_peer(&mut hub, from, &name, conn.clone(), control_tx))
+            return Err("name is not on this server's whitelist");
         }
-    };
-    let (id, name) = match attempt {
-        Ok(pair) => pair,
+        if hub.peers.len() >= hub.opts.normalized_max_players() {
+            return Err("server is full");
+        }
+        let profile = if let Some(key) = key {
+            let dir = hub.opts.profile_directory.clone().ok_or("online profiles are disabled on this server")?;
+            let key_id = key.id();
+            if hub.peers.values().any(|peer| peer.profile_id.as_ref() == Some(&key_id)) {
+                return Err("this online profile is already connected");
+            }
+            let position = profile::load(&dir, &key_id).map_err(|error| {
+                log(format!("could not load an online profile: {error}"));
+                "could not load online profile"
+            })?;
+            Some((dir, key_id, position))
+        } else {
+            None
+        };
+        let peer_id = profile.as_ref().map(|(_, key_id, _)| key_id.clone());
+        let position = profile.as_ref().and_then(|(_, _, position)| *position);
+        let (id, name) = insert_peer(&mut hub, from, &name, conn.clone(), control_tx, peer_id, position);
+        Ok((id, name, profile))
+    })();
+    let (id, name, profile) = match attempt {
+        Ok(joined) => joined,
         Err(reason) => return reject_and_close(&mut tx, reason).await,
     };
     log(format!("{from}: {name:?} joined as {id}"));
@@ -589,20 +705,68 @@ async fn player(
         }
     });
 
+    let mut checkpoint = None;
+    let mut last_save = Instant::now();
     let snapshots = async {
         loop {
             match conn.read_datagram().await {
                 Ok(bytes) => {
-                    if let Ok(Datagram::Own(state)) = Datagram::decode(&bytes) {
+                    let decoded = Datagram::decode(&bytes);
+                    if let Ok(Datagram::Ambient { source: 0, frame }) = decoded {
+                        let mut hub = hub.lock().unwrap();
+                        let now = Instant::now();
+                        if id != hub.ambient_source
+                            || hub.last_ambient.is_some_and(|(seq, last)| !frame.follows(seq) || now.duration_since(last) < Duration::from_millis(80))
+                        {
+                            continue;
+                        }
+                        let Some((state, arrived)) = hub.peers.get(&id).and_then(|peer| peer.latest_state) else { continue };
+                        if now.duration_since(arrived) >= Duration::from_secs(1)
+                            || frame.peds.iter().flatten().map(|ped| ped.position)
+                                .chain(frame.cars.iter().flatten().map(|car| car.position))
+                                .any(|position| position.into_iter().zip(state.position)
+                                    .map(|(a, b)| (a - b).powi(2)).sum::<f32>() > 100.0_f32.powi(2))
+                        {
+                            continue;
+                        }
+                        hub.last_ambient = Some((frame.seq, now));
+                        let message = Bytes::from(Datagram::Ambient { source: id, frame }.encode());
+                        for (&recipient, peer) in &hub.peers {
+                            if recipient != id {
+                                let _ = peer.conn.send_datagram(message.clone());
+                            }
+                        }
+                    } else if let Ok(Datagram::Own { state, save_checkpoint }) = decoded {
                         let others: Vec<_> = {
                             let mut hub = hub.lock().unwrap();
                             let Some(peer) = hub.peers.get_mut(&id) else { continue };
-                            if !peer.update_state(state, Instant::now()) {
+                            let now = Instant::now();
+                            let previous = peer.latest_state.map(|(_, received)| received);
+                            if !peer.update_state(state, now) {
                                 continue;
+                            }
+                            if let Some(mission) = hub.mission.as_mut() {
+                                mission.observe(id, state, now, previous);
+                            }
+                            if let Some(race) = hub.race.as_mut() {
+                                let notices = race.movement(id, state, now);
+                                hub.activity_notices("race", notices);
                             }
                             hub.peers.iter().filter(|(k, _)| **k != id).map(|(_, p)| p.conn.clone()).collect()
                         };
                         let out = Bytes::from(Datagram::Peer { id, state }.encode());
+                        if let Some((dir, key_id, _)) = &profile
+                            && save_checkpoint && state.vehicle.is_none() && state.health > 0.0
+                            && profile::valid_position(state.position)
+                        {
+                            checkpoint = Some(state.position);
+                            if last_save.elapsed() >= CHECKPOINT_INTERVAL {
+                                last_save = Instant::now();
+                                if let Err(error) = profile::save(dir, key_id, state.position) {
+                                    log(format!("could not checkpoint online position: {error}"));
+                                }
+                            }
+                        }
                         for c in others {
                             let _ = c.send_datagram(out.clone());
                         }
@@ -616,9 +780,36 @@ async fn player(
         loop {
             match read_control(&mut rx).await {
                 Ok(Control::SendChat { text }) => {
-                    let frame = Control::Chat { id, name: name.clone(), text };
-                    for p in hub.lock().unwrap().peers.values() {
-                        p.send_control(frame.clone());
+                    {
+                        let mut hub = hub.lock().unwrap();
+                        let (verb, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
+                        if verb.eq_ignore_ascii_case("/race") {
+                            let notices = if args.trim().eq_ignore_ascii_case("where") {
+                                let text = hub.peers.get(&id).and_then(|peer| peer.latest_state)
+                                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(1))
+                                    .map_or_else(|| "Enter free roam to get your coordinates".into(), |(state, _)| {
+                                        let [x, y, z] = state.vehicle.map_or(state.position, |vehicle| vehicle.position);
+                                        format!("Current position: {x:.2} {y:.2} {z:.2}")
+                                    });
+                                vec![Notice { recipient: Some(id), text }]
+                            } else {
+                                hub.race.as_mut().map_or_else(|| vec![Notice {
+                                    recipient: Some(id), text: "This server has no race course configured".into(),
+                                }], |race| race.command(id, &name, args.trim(), Instant::now()))
+                            };
+                            hub.activity_notices("race", notices);
+                        } else if verb.eq_ignore_ascii_case("/mission") {
+                            let notices = hub.mission.as_mut().map_or_else(
+                                || vec![Notice::one(id, "This server has no mission configured")],
+                                |mission| mission.command(id, args.trim(), Instant::now()),
+                            );
+                            hub.activity_notices("mission", notices);
+                        } else {
+                            let frame = Control::Chat { id, name: name.clone(), text };
+                            for p in hub.peers.values() {
+                                p.send_control(frame.clone());
+                            }
+                        }
                     }
                     // Throttle chat without delaying this player's movement snapshots.
                     tokio::time::sleep(CHAT_INTERVAL).await;
@@ -645,9 +836,16 @@ async fn player(
                 Ok(Control::FoundSecret { zone }) => {
                     let frame = Control::SecretFound { id, zone };
                     {
-                        let hub = hub.lock().unwrap();
-                        for p in hub.peers.values() {
-                            p.send_control(frame.clone());
+                        let mut hub = hub.lock().unwrap();
+                        if let Some(peer) = hub.peers.get_mut(&id) {
+                            if peer.discovered_zones.contains(&zone) {
+                                peer.send_control(frame);
+                            } else if peer.discovered_zones.len() < MAX_SECRET_ZONES {
+                                peer.discovered_zones.insert(zone);
+                                for p in hub.peers.values() {
+                                    p.send_control(frame.clone());
+                                }
+                            }
                         }
                     }
                     tokio::time::sleep(CHAT_INTERVAL).await;
@@ -663,12 +861,26 @@ async fn player(
     };
 
     // Leave.
+    if let (Some((dir, key_id, _)), Some(position)) = (profile, checkpoint) {
+        if let Err(error) = profile::save(&dir, &key_id, position) {
+            log(format!("could not save online position on leave: {error}"));
+        }
+    }
     {
         let mut hub = hub.lock().unwrap();
         hub.peers.remove(&id);
+        if let Some(race) = hub.race.as_mut() {
+            let notices = race.depart(id);
+            hub.activity_notices("race", notices);
+        }
+        if let Some(mission) = hub.mission.as_mut() {
+            let notices = mission.depart(id);
+            hub.activity_notices("mission", notices);
+        }
         for p in hub.peers.values() {
             p.send_control(Control::Left { id });
         }
+        hub.assign_ambient_source();
         hub.sync_status();
     }
     writer.abort();
@@ -682,6 +894,8 @@ fn insert_peer(
     raw_name: &str,
     conn: quinn::Connection,
     control: mpsc::Sender<Control>,
+    profile_id: Option<String>,
+    position: Option<[f32; 3]>,
 ) -> (u16, String) {
     let id = loop {
         hub.next_id = hub.next_id.wrapping_add(1);
@@ -690,15 +904,30 @@ fn insert_peer(
         }
     };
     let name = clean_name(raw_name, id);
-    control.try_send(Control::Welcome { id }).ok();
+    control.try_send(match position {
+        Some(position) => Control::ProfileWelcome { id, position },
+        None => Control::Welcome { id },
+    }).ok();
     if let Some(world) = hub.world {
         control.try_send(Control::World(world)).ok();
+    }
+    for (&hash, &open) in &hub.doors {
+        control.try_send(Control::Door { hash, open }).ok();
+    }
+    for arena in &hub.opts.arenas {
+        control.try_send(Control::Arena(arena.clone())).ok();
     }
     for (&other, p) in &hub.peers {
         control.try_send(Control::Joined { id: other, name: p.name.clone() }).ok();
         p.send_control(Control::Joined { id, name: name.clone() });
     }
-    hub.peers.insert(id, Peer { name: name.clone(), from, conn, control, latest_state: None, last_hit: None });
+    hub.peers.insert(id, Peer {
+        name: name.clone(), from, conn, control, latest_state: None, last_hit: None,
+        profile_id, discovered_zones: HashSet::new(),
+    });
+    if !hub.assign_ambient_source() && hub.ambient_source != 0 {
+        hub.peers[&id].send_control(Control::AmbientSource { id: hub.ambient_source });
+    }
     hub.sync_status();
     (id, name)
 }

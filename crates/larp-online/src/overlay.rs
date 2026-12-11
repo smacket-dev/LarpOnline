@@ -60,6 +60,7 @@ const OFFLINE_ACCENT: u32 = 0xffd5_b66c;
 pub enum ChatAction {
     Online,
     Story,
+    CheckpointHere,
     Join(String),
     JoinListed(usize),
     Servers(usize),
@@ -81,6 +82,7 @@ pub fn parse_chat_command(input: &str) -> Option<ChatAction> {
         match cmd.as_str() {
             "online" if parts.next().is_none() => Some(ChatAction::Online),
             "story" if parts.next().is_none() => Some(ChatAction::Story),
+            "checkpoint" if parts.next() == Some("here") && parts.next().is_none() => Some(ChatAction::CheckpointHere),
             "servers" => {
                 let page = parts.next().map_or(Ok(1), str::parse).ok()?;
                 (page > 0 && parts.next().is_none()).then_some(ChatAction::Servers(page))
@@ -97,6 +99,7 @@ pub fn parse_chat_command(input: &str) -> Option<ChatAction> {
                 }
             }
             "help" | "?" => Some(ChatAction::Help),
+            "race" | "mission" => Some(ChatAction::SendChat(trimmed.to_owned())),
             "clock" | "time" => {
                 let h: u8 = parts.next()?.parse().ok()?;
                 let m: u8 = parts.next().map_or(Ok(0), str::parse).ok()?;
@@ -360,6 +363,9 @@ fn submit_input() {
         Some(ChatAction::Story) => {
             std::thread::spawn(crate::online::go_story);
         }
+        Some(ChatAction::CheckpointHere) => {
+            crate::online::checkpoint_here();
+        }
         Some(ChatAction::Join(target)) => {
             if let Some(dir) = MOD_DIR.get() {
                 std::thread::spawn(move || crate::online::join_target(dir, &target));
@@ -385,6 +391,9 @@ fn submit_input() {
             crate::online::send_hit(target, larp_online_net::proto::UNARMED_HASH, amount);
         }
         Some(ChatAction::Help) => {
+            push_notice("/race status, join, start, leave, or results");
+            push_notice("/mission status, join, start, leave, or result");
+            push_notice("/checkpoint here enables updates after a checkpoint resume times out");
             push_notice(
                 "/online /story /servers [PAGE] /join INVITE or NUMBER /clock HH MM /weather NAME",
             );
@@ -1537,6 +1546,7 @@ mod tests {
     fn chat_command_parser_handles_commands_and_chat() {
         assert_eq!(parse_chat_command("/online"), Some(ChatAction::Online));
         assert_eq!(parse_chat_command(" /story "), Some(ChatAction::Story));
+        assert_eq!(parse_chat_command("/checkpoint here"), Some(ChatAction::CheckpointHere));
         assert_eq!(parse_chat_command("/servers"), Some(ChatAction::Servers(1)));
         assert_eq!(parse_chat_command("/servers 2"), Some(ChatAction::Servers(2)));
         assert_eq!(parse_chat_command("/servers 0"), None);
@@ -1566,6 +1576,8 @@ mod tests {
         );
         assert_eq!(parse_chat_command("/hit 0 25"), None);
         assert_eq!(parse_chat_command("/help"), Some(ChatAction::Help));
+        assert_eq!(parse_chat_command("/race join"), Some(ChatAction::SendChat("/race join".into())));
+        assert_eq!(parse_chat_command("/mission join"), Some(ChatAction::SendChat("/mission join".into())));
         assert_eq!(
             parse_chat_command("hello team"),
             Some(ChatAction::SendChat("hello team".into()))

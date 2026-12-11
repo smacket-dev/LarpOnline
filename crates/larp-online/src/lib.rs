@@ -22,6 +22,8 @@ pub mod config;
 pub mod online;
 pub mod experiment;
 pub mod log;
+mod native;
+mod arena;
 pub mod overlay;
 pub mod pe;
 pub mod secrets;

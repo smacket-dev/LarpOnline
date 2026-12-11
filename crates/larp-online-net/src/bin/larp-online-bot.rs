@@ -11,8 +11,10 @@
 //! With `--away M`, the circle moves M metres east for 20 s of every 40 (first 20 s at home),
 //! for testing what the game does as a player leaves range and comes back.
 //! With `--pause START SECONDS`, it withholds position updates for that interval while connected.
+//! With `--chat-stdin`, each input line is sent as chat or a slash command.
 
 use std::collections::HashMap;
+use std::io::{self, BufRead};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use larp_online_net::browser;
 use larp_online_net::client::{self, Config, Event};
-use larp_online_net::proto::{LocalState, VehicleState};
+use larp_online_net::proto::{AMBIENT_LIMIT, TRAFFIC_LIMIT, TRAFFIC_SEATS, AmbientFrame, AmbientPed, LocalState, TrafficCar, VehicleState};
 use larp_online_net::tls::parse_fingerprint;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,7 +31,7 @@ fn probe(config: &Config) -> ExitCode {
     if config.fingerprint.is_none() {
         let resolved_pin = config.resolve_invite().ok().and_then(|c| c.fingerprint);
         if resolved_pin.is_none() {
-            eprintln!("--probe requires --pin with the fingerprint printed by the relay");
+            eprintln!("--probe requires --pin with the server's fingerprint, or a pinned invite");
             return ExitCode::from(2);
         }
     }
@@ -53,18 +55,18 @@ fn probe(config: &Config) -> ExitCode {
         match outcome {
             _ if welcomed => Ok(()),
             Ok(reason) => Err(reason),
-            Err(_) => Err(format!("no relay welcome within {} seconds", PROBE_TIMEOUT.as_secs())),
+            Err(_) => Err(format!("no server welcome within {} seconds", PROBE_TIMEOUT.as_secs())),
         }
     });
     runtime.shutdown_background();
 
     match result {
         Ok(()) => {
-            println!("Relay reachable at {}. Certificate fingerprint verified.", config.server);
+            println!("Joined {}. Certificate fingerprint verified.", config.server);
             ExitCode::SUCCESS
         }
         Err(reason) => {
-            eprintln!("Relay check failed for {}: {reason}", config.server);
+            eprintln!("Join check failed for {}: {reason}", config.server);
             ExitCode::FAILURE
         }
     }
@@ -73,18 +75,29 @@ fn probe(config: &Config) -> ExitCode {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(server) = args.next() else {
-        eprintln!("usage: larp-online-bot SERVER:PORT [--name NAME] [--pin FINGERPRINT] [--password PASS] [--at X Y Z] [--demo] [--away M] [--pause START SECONDS]");
+        eprintln!("usage: larp-online-bot SERVER:PORT [--name NAME] [--pin FINGERPRINT] [--password PASS] [--at X Y Z] [--demo] [--away M] [--pause START SECONDS] [--model HEX] [--switch-model SECONDS HEX] [--veh | --vehicle-model HEX] [--switch-seat SECONDS SEAT]");
         eprintln!("       larp-online-bot SERVER:PORT --probe --pin FINGERPRINT");
         eprintln!("       larp-online-bot SERVER:PORT --status");
+        eprintln!("       Add --chat-stdin to send chat or slash commands from standard input");
+        eprintln!("       larp-online-bot SERVER:PORT [--pedestrian-model HEX] [--traffic-model HEX] [--at X Y Z]");
+        eprintln!("       Add --traffic-driver-model HEX or --traffic-passenger-model HEX with --traffic-model");
         return ExitCode::from(2);
     };
-    let mut config = Config { server, name: "bot".into(), fingerprint: None, password: None };
+    let mut config = Config { server, name: "bot".into(), ..Default::default() };
     let mut at = [-6720.0f32, 4190.0, 3.0];
     let mut demo = false;
     let mut away = 0.0f32;
     let mut pause = None;
-    let mut veh_model: Option<u32> = None;
+    let mut veh_model = None;
+    let mut model = None;
+    let mut switch_model = None;
+    let mut switch_seat = None;
+    let mut pedestrian_model = None;
+    let mut traffic_model = None;
+    let mut occupants = [0; TRAFFIC_SEATS];
+    let parse_model = |value: String| u64::from_str_radix(value.trim_start_matches("0x"), 16).expect("hex model asset hash");
     let mut probe_only = false;
+    let mut chat_stdin = false;
     let mut status_only = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -98,11 +111,27 @@ fn main() -> ExitCode {
             }
             "--password" => config.password = Some(args.next().expect("PASSWORD")),
             "--probe" => probe_only = true,
+            "--chat-stdin" => chat_stdin = true,
             "--status" => status_only = true,
             "--at" => at = [0, 1, 2].map(|_| args.next().and_then(|v| v.parse().ok()).expect("X Y Z")),
             "--demo" => demo = true,
             "--away" => away = args.next().and_then(|v| v.parse().ok()).expect("M"),
-            "--veh" => veh_model = Some(0x0b00_1d04),
+            "--veh" => { veh_model.get_or_insert(0); }
+            "--vehicle-model" => veh_model = Some(parse_model(args.next().expect("HEX"))),
+            "--switch-seat" => {
+                let seconds = args.next().and_then(|v| v.parse::<u64>().ok()).expect("SECONDS");
+                let seat = args.next().and_then(|v| v.parse::<u8>().ok()).filter(|&seat| seat <= 15).expect("seat 0 through 15");
+                switch_seat = Some((Duration::from_secs(seconds), seat));
+            }
+            "--model" => model = Some(parse_model(args.next().expect("HEX"))),
+            "--pedestrian-model" => pedestrian_model = Some(parse_model(args.next().expect("HEX"))),
+            "--traffic-model" => traffic_model = Some(parse_model(args.next().expect("HEX"))),
+            "--traffic-driver-model" => occupants[0] = parse_model(args.next().expect("HEX")),
+            "--traffic-passenger-model" => occupants[1] = parse_model(args.next().expect("HEX")),
+            "--switch-model" => {
+                let seconds: u64 = args.next().and_then(|v| v.parse().ok()).expect("SECONDS");
+                switch_model = Some((Duration::from_secs(seconds), parse_model(args.next().expect("HEX"))));
+            }
             "--pause" => {
                 let start: u64 = args.next().and_then(|v| v.parse().ok()).expect("START in seconds");
                 let length = args.next().and_then(|v| v.parse().ok()).expect("SECONDS");
@@ -145,6 +174,8 @@ fn main() -> ExitCode {
                 return None;
             }
         }
+        let model = switch_model.filter(|(when, _)| elapsed >= *when).map(|(_, hash)| hash).or(model);
+        let seat = switch_seat.filter(|(when, _)| elapsed >= *when).map_or(0, |(_, seat)| seat);
         let elapsed = elapsed.as_secs_f32();
         let angle = if !demo {
             elapsed * 0.3 // about 1.5 m/s on a 5 m circle
@@ -173,13 +204,25 @@ fn main() -> ExitCode {
             VehicleState {
                 id: 0x7000_0001,
                 model,
-                seat: 0,
+                seat,
                 position,
                 quat: [0.0, 0.0, s, c],
                 velocity: [-spd * angle.sin(), spd * angle.cos(), 0.0],
             }
         });
-        Some(LocalState { position, heading, vehicle, ..Default::default() })
+        let ambient = (pedestrian_model.is_some() || traffic_model.is_some()).then(|| {
+            let mut peds = [None; AMBIENT_LIMIT];
+            peds[0] = pedestrian_model.map(|model| AmbientPed { id: 1, model, position: [position[0] + 4.0, position[1], position[2]], heading });
+            let mut cars = [None; TRAFFIC_LIMIT];
+            let (s, c) = (angle * 0.5).sin_cos();
+            cars[0] = traffic_model.map(|model| TrafficCar {
+                id: 2, model, position: [position[0] - 5.0, position[1], position[2]],
+                quat: [0.0, 0.0, s, c], velocity: [-1.5 * angle.sin(), 1.5 * angle.cos(), 0.0],
+                occupants,
+            });
+            AmbientFrame { seq: (elapsed * 2.5) as u32, peds, cars }
+        });
+        Some(LocalState { position, heading, model, vehicle, ambient, health: 100.0, ..Default::default() })
     };
     let last_print: Mutex<HashMap<u16, Instant>> = Mutex::default();
     let events = move |e: Event| match e {
@@ -188,12 +231,37 @@ fn main() -> ExitCode {
             if last.get(&id).is_none_or(|t| t.elapsed().as_secs() >= 1) {
                 last.insert(id, Instant::now());
                 let [x, y, z] = state.position;
-                println!("player {id} at {x:.2} {y:.2} {z:.2} (seq {})", state.seq);
+                if let Some(v) = state.vehicle {
+                    println!("player {id} at {x:.2} {y:.2} {z:.2} (seq {}, vehicle {:#010x}, model {:#018x}, seat {})",
+                        state.seq, v.id, v.model, v.seat);
+                } else {
+                    println!("player {id} at {x:.2} {y:.2} {z:.2} (seq {})", state.seq);
+                }
             }
         }
         other => println!("{other:?}"),
     };
-    let _client = client::spawn(config, Box::new(local), Box::new(events)).expect("thread");
+    let client = client::spawn(config, Box::new(local), Box::new(events)).expect("thread");
+    if chat_stdin {
+        for line in io::stdin().lock().lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    eprintln!("Could not read chat input: {error}");
+                    client.stop();
+                    return ExitCode::FAILURE;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Err(error) = client.send_chat(line.trim()) {
+                eprintln!("Could not send chat: {error}");
+            }
+        }
+        client.stop();
+        return ExitCode::SUCCESS;
+    }
     loop {
         std::thread::park();
     }

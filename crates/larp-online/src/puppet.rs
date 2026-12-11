@@ -10,14 +10,20 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use larp_online_net::proto::{AMBIENT_LIMIT, AmbientFrame, AmbientPed};
 
 use crate::builds::Player;
 use crate::log;
-use crate::player::{qword, read};
+use crate::player::{qword, read, read_into, unpack};
 
 /// How far from the local player an entity may be to be borrowed.
 const REACH: f32 = 150.0;
 const WALK_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const AMBIENT_SAMPLE_INTERVAL: Duration = Duration::from_millis(400);
+const AMBIENT_TIMEOUT: Duration = Duration::from_secs(2);
+const AMBIENT_RADIUS: f32 = 65.0;
+const ENTITY_SCAN_CHUNK: usize = 64 * 1024;
+const ENTITY_POSITION_END: usize = crate::player::BLOCK as usize + 16;
 
 /// A remote player gets a stand-in only while this close to the local one
 /// (horizontally), and loses it beyond [`HIDE_BEYOND`]; the gap keeps one at
@@ -33,12 +39,12 @@ const DYNAMIC: u8 = 9;
 const DYNAMIC_RENDER: u8 = 13;
 
 #[derive(Clone, Copy)]
-struct Puppet {
+pub(crate) struct Puppet {
     entity: u64,
-    companion: u64,
+    pub(crate) companion: u64,
     owned: bool,
-    model: Option<u32>,
-    handle: u32,
+    pub(crate) model: Option<u64>,
+    pub(crate) handle: u32,
 }
 
 #[derive(Default)]
@@ -48,7 +54,7 @@ struct State {
     puppets: HashMap<u16, Puppet>,
     /// Smoothed move-blend ratio per peer so gait changes ease cleanly.
     peer_blend: HashMap<u16, f32>,
-    /// When a peer without a puppet may look for one again.
+    /// When a peer may spawn a missing puppet or retry a model change.
     retry: HashMap<u16, Instant>,
     /// People nearby and where each was at the last look (about once a
     /// second), to tell the walking ones.
@@ -57,6 +63,11 @@ struct State {
     looked: Option<Instant>,
     /// Peers too far away for a stand-in (for logging the change once).
     far: std::collections::HashSet<u16>,
+    ambient_peds: HashMap<u32, Puppet>,
+    ambient_source: u16,
+    next_ambient_sample: Option<Instant>,
+    next_ambient_spawn: Option<Instant>,
+    entity_scan_buffer: Vec<u8>,
 }
 
 impl State {
@@ -77,29 +88,189 @@ impl State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+struct AmbientRelay {
+    source: u16,
+    incoming: Option<(AmbientFrame, Instant)>,
+    outgoing: Option<AmbientFrame>,
+}
+
+static AMBIENT: Mutex<AmbientRelay> = Mutex::new(AmbientRelay { source: 0, incoming: None, outgoing: None });
+
+pub(crate) fn ambient_source(id: u16) {
+    let mut relay = AMBIENT.lock().unwrap();
+    if relay.source != id {
+        *relay = AmbientRelay { source: id, incoming: None, outgoing: None };
+    }
+}
+
+pub(crate) fn receive_ambient(source: u16, frame: AmbientFrame) {
+    let mut relay = AMBIENT.lock().unwrap();
+    if source == relay.source && relay.incoming.is_none_or(|(last, _)| frame.follows(last.seq)) {
+        relay.incoming = Some((frame, Instant::now()));
+    }
+}
+
+pub(crate) fn local_ambient() -> Option<AmbientFrame> {
+    AMBIENT.try_lock().ok()?.outgoing
+}
+
+fn ambient_tick(state: &mut State, base: u64, player: &Player, set: u64, me: u64, here: [f32; 3]) -> Vec<u64> {
+    let now = Instant::now();
+    let (source, incoming, sequence) = {
+        let Ok(relay) = AMBIENT.try_lock() else { return Vec::new() };
+        (relay.source, relay.incoming, relay.outgoing.map_or(0, |frame| frame.seq))
+    };
+    if source != state.ambient_source {
+        crate::vehicle::clear_traffic(base, player, me);
+        for (_, puppet) in state.ambient_peds.drain() {
+            release_puppet(base, player, 0, puppet, "ambient source changed");
+        }
+        state.ambient_source = source;
+        state.next_ambient_sample = None;
+    }
+    if source == 0 { return Vec::new(); }
+    if source == crate::online::my_id() {
+        if state.next_ambient_sample.is_none_or(|next| now >= next) {
+            state.next_ambient_sample = Some(now + AMBIENT_SAMPLE_INTERVAL);
+            let mut nearby: Vec<_> = nearby_ped_entities(base, player, here, &mut state.entity_scan_buffer)
+                .into_iter().filter_map(|(entity, position, range)| {
+                if entity == me || state.puppets.values().any(|puppet| puppet.entity == entity) { return None; }
+                let companion = free_companion(base, player, entity)?;
+                if !is_person(companion) || crate::vehicle::ped_seat_state(companion).is_some() { return None; }
+                let id = crate::vehicle::handle_of(companion);
+                if id == 0 { return None; }
+                let model = crate::experiment::ped_asset_hash(crate::experiment::ped_model_token(entity)?)?;
+                let heading = crate::player::heading(entity)?;
+                Some((range, AmbientPed { id, model, position, heading }))
+            }).collect();
+            nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut frame = AmbientFrame {
+                seq: sequence.wrapping_add(1), peds: [None; AMBIENT_LIMIT],
+                cars: crate::vehicle::sample_traffic(base, player, me, here, AMBIENT_RADIUS),
+            };
+            for (slot, (_, ped)) in frame.peds.iter_mut().zip(nearby) {
+                *slot = Some(ped);
+            }
+            let mut relay = AMBIENT.lock().unwrap();
+            if relay.source == source { relay.outgoing = Some(frame); }
+        }
+        return Vec::new();
+    }
+
+    let frame = incoming.filter(|(_, at)| now.duration_since(*at) < AMBIENT_TIMEOUT);
+    let visible: Vec<_> = frame.iter().flat_map(|(frame, _)| frame.peds.iter().flatten())
+        .filter(|ped| distance(ped.position, here) <= AMBIENT_RADIUS).collect();
+    state.ambient_peds.retain(|&id, puppet| {
+        if visible.iter().any(|ped| ped.id == id && Some(ped.model) == puppet.model)
+            && owned_companion(base, player, puppet.entity) == Some(puppet.companion)
+            && crate::vehicle::handle_of(puppet.companion) == puppet.handle
+        {
+            return true;
+        }
+        release_puppet(base, player, 0, *puppet, "ambient pedestrian no longer in range");
+        false
+    });
+    let traffic = frame.as_ref().map(|(frame, _)| (frame.seq, &frame.cars));
+    let mut needed = crate::vehicle::sync_traffic(base, player, set, me, here, traffic, AMBIENT_RADIUS);
+    for ped in visible {
+        if let std::collections::hash_map::Entry::Vacant(entry) = state.ambient_peds.entry(ped.id) {
+            needed.push(ped.model);
+            if state.next_ambient_spawn.is_some_and(|next| now < next) { continue; }
+            state.next_ambient_spawn = Some(now + Duration::from_millis(100));
+            let Some(puppet) = spawn_peer_model(ped.model, ped.position, ped.heading) else { continue };
+            log::line(&format!("ambient: spawned pedestrian {:#010x} from player {source}", ped.id));
+            entry.insert(puppet);
+        }
+        let puppet = state.ambient_peds[&ped.id];
+        let from = crate::player::block(puppet.entity).unwrap_or(ped.position);
+        let at = std::array::from_fn(|i| from[i] + (ped.position[i] - from[i]) * 0.25);
+        let blend = speed_to_blend(distance(from, ped.position) * 5.0);
+        let matrix = crate::player::matrix(at, ped.heading);
+        crate::pin::hold(puppet.entity, puppet.companion, &matrix, blend);
+        crate::experiment::set_matrix_full(set, puppet.entity, &matrix);
+        move_body(base, player, puppet.entity, &matrix);
+        move_companion(puppet.entity, &matrix);
+        move_frames(puppet.entity, &matrix);
+        apply_cped_motion(base, player, puppet.companion, blend);
+    }
+    needed
+}
+
 /// The pool's used entities.
 fn entities(base: u64, player: &Player) -> Vec<u64> {
-    let Some(pool) = qword(base + player.entity_pool) else { return Vec::new() };
+    pool_members(base + player.entity_pool, 0x2_0000)
+}
+
+pub(crate) fn pool_members(global: u64, limit: u64) -> Vec<u64> {
+    let Some(pool) = qword(global).filter(|&pool| pool != 0) else { return Vec::new() };
     let (Some(storage), Some(sc), Some(words), Some(mask)) = (qword(pool), qword(pool + 8), qword(pool + 0x28), qword(pool + 0x30)) else {
         return Vec::new();
     };
-    let (stride, cap) = (sc & 0xffff_ffff, (sc >> 32).min(0x2_0000));
+    let (stride, cap) = (sc & 0xffff_ffff, (sc >> 32).min(limit));
     let mask = mask & 0xffff_ffff;
+    if storage == 0 || words == 0 || stride == 0 || cap == 0 || mask == 0 {
+        return Vec::new();
+    }
     // All the slot words in one read (this runs on the game thread).
     let mut wb = vec![0u8; cap as usize * 4];
-    let mut got = 0usize;
-    // SAFETY: our own process; the buffer's length is passed; a bad address fails the call.
-    let ok = unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(), words as *const _, wb.as_mut_ptr().cast(), wb.len(), &mut got)
-    };
-    if ok == 0 || got != wb.len() {
+    if !read_into(words, &mut wb) {
         return Vec::new();
     }
     (0..cap)
         .filter(|&i| u64::from(u32::from_le_bytes(wb[i as usize * 4..][..4].try_into().unwrap())) & mask == mask)
         .map(|i| storage + i * stride)
         .collect()
+}
+
+fn nearby_ped_entities(base: u64, player: &Player, here: [f32; 3], scratch: &mut Vec<u8>) -> Vec<(u64, [f32; 3], f32)> {
+    let active = entities(base, player);
+    let vtables = [base + player.ped_vtable, base + player.ped_render_vtable];
+    let classify = |entity, bytes: &[u8]| {
+        let vt = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if !vtables.contains(&vt) { return None; }
+        let position = unpack(bytes[crate::player::BLOCK as usize..ENTITY_POSITION_END].try_into().unwrap());
+        let range = distance(position, here);
+        (range <= AMBIENT_RADIUS).then_some((entity, position, range))
+    };
+    let mut nearby = Vec::new();
+    let mut remaining = active.as_slice();
+    while let Some(&start) = remaining.first() {
+        let count = remaining.partition_point(|&address| address - start <= (ENTITY_SCAN_CHUNK - ENTITY_POSITION_END) as u64);
+        let (group, rest) = remaining.split_at(count);
+        let length = (group[count - 1] - start) as usize + ENTITY_POSITION_END;
+        scratch.resize(length, 0);
+        if read_into(start, scratch) {
+            nearby.extend(group.iter().filter_map(|&entity| {
+                let offset = (entity - start) as usize;
+                classify(entity, &scratch[offset..offset + ENTITY_POSITION_END])
+            }));
+        } else {
+            // A gap in the pool can include an unreadable page.
+            nearby.extend(group.iter().filter_map(|&entity| {
+                classify(entity, &read::<ENTITY_POSITION_END>(entity)?)
+            }));
+        }
+        remaining = rest;
+    }
+    nearby
+}
+
+pub(crate) fn compare_population_scan(ped: u64) {
+    let Some((base, player)) = crate::tick::active_player() else { return };
+    let Some(here) = crate::player::block(ped) else { return };
+    let started = Instant::now();
+    let before: Vec<_> = entities(*base, player).into_iter().filter(|&entity| {
+        crate::player::block(entity).is_some_and(|position| distance(position, here) <= AMBIENT_RADIUS)
+            && qword(entity).is_some_and(|vtable| [base + player.ped_vtable, base + player.ped_render_vtable].contains(&vtable))
+    }).collect();
+    let before_time = started.elapsed();
+    let started = Instant::now();
+    let after: Vec<_> = nearby_ped_entities(*base, player, here, &mut Vec::new())
+        .into_iter().map(|(entity, _, _)| entity).collect();
+    let after_time = started.elapsed();
+    log::line(&format!("population scan: per-entity {:.3} ms, batched {:.3} ms, {} / {} candidates, match={}",
+        before_time.as_secs_f64() * 1000.0, after_time.as_secs_f64() * 1000.0,
+        before.len(), after.len(), before == after));
 }
 
 /// A dynamic entity with a live companion, regardless of seat attachment.
@@ -179,7 +350,7 @@ fn borrow(base: u64, player: &Player, me: u64, near: [f32; 3], taken: &[u64], wa
         .or_else(|| nearest(false).map(|(p, d)| (p, d, false)))
 }
 
-fn release_puppet(base: u64, player: &Player, id: u16, p: Puppet, why: &str) {
+pub(crate) fn release_puppet(base: u64, player: &Player, id: u16, p: Puppet, why: &str) {
     crate::pin::release(p.companion);
     if p.owned
         && qword(p.companion) == Some(base + player.companion_vtable)
@@ -192,6 +363,24 @@ fn release_puppet(base: u64, player: &Player, id: u16, p: Puppet, why: &str) {
             p.entity
         ));
     }
+}
+
+fn spawn_puppet(model: u32, at: [f32; 3], heading: f32) -> Option<Puppet> {
+    let asset = crate::experiment::ped_asset_hash(model);
+    let (entity, companion) = crate::native::while_model_is_available(|| {
+        crate::experiment::spawn_ped_model_at(model, at, heading)
+    })?;
+    let handle = crate::vehicle::handle_of(companion);
+    Some(Puppet { entity, companion, owned: true, model: asset, handle })
+}
+
+pub(crate) fn spawn_peer_model(asset: u64, at: [f32; 3], heading: f32) -> Option<Puppet> {
+    let token = crate::experiment::ped_token_for_asset(asset)?;
+    if crate::experiment::loaded_ped_model(token).is_none() {
+        crate::native::request_remote_model(token, asset);
+        return None;
+    }
+    spawn_puppet(token, at, heading)
 }
 
 /// Writes `blend` and `speed` directly onto `CPed` (`CPedMotionData` at `+0x14b0`)
@@ -285,6 +474,12 @@ pub fn on_tick(base: u64, player: &Player, me: u64, here: [f32; 3]) {
     match crate::online::online_now() {
         None => return,
         Some(false) => {
+            crate::native::retain_remote_model(|_| false);
+            crate::vehicle::clear_traffic(base, player, me);
+            for (_, puppet) in state.ambient_peds.drain() {
+                release_puppet(base, player, 0, puppet, "left shared pedestrians session");
+            }
+            state.ambient_source = 0;
             if !state.puppets.is_empty() {
                 log::line(&format!("puppet: story: letting go of {}", state.puppets.len()));
                 for (id, p) in state.puppets.drain() {
@@ -374,7 +569,7 @@ pub fn on_tick(base: u64, player: &Player, me: u64, here: [f32; 3]) {
         peer && available
     });
 
-    crate::vehicle::sync_remote(base, player, set, me, here, &peers, &state.far, true);
+    let vehicle_assets = crate::vehicle::sync_remote(base, player, set, me, here, &peers, &state.far, true);
 
     // Use the lowest peer ID for conflicting snapshots of the same seat. The
     // real local occupant keeps their seat. Empty old seats before filling new ones.
@@ -388,62 +583,65 @@ pub fn on_tick(base: u64, player: &Player, me: u64, here: [f32; 3]) {
         let v = p.vehicle?;
         (claims.get(&(v.id, v.seat)) == Some(&p.id)).then(|| crate::vehicle::seat_target(me, v)).flatten().map(|seat| (p.id, seat))
     }).collect();
-    for (&id, p) in &state.puppets {
+    state.puppets.retain(|&id, p| {
         if p.owned
             && let Some(seat) = crate::vehicle::ped_seat_state(p.companion)
             && targets.get(&id) != Some(&seat)
         {
+            // The engine can keep the driver task bound to a remote ped when
+            // it is reseated in the same frame. A fresh ped leaves the shared
+            // car intact and enters only the new seat.
+            if seat.1 == 0 && targets.get(&id).is_some_and(|&(vehicle, _)| vehicle == seat.0) {
+                release_puppet(base, player, id, *p, "changed from driver to passenger");
+                return false;
+            }
             crate::vehicle::unseat_ped(p.companion);
         }
-    }
+        true
+    });
 
     for &pv in &peers {
         let (id, at, heading, speed) = (pv.id, pv.position, pv.heading, pv.speed);
         if !near.contains(&id) {
             continue;
         }
-        if let Some(model_token) = pv.model
+        if let Some(asset) = pv.model
             && let Some(existing) = state.puppets.get(&id).copied()
+            && existing.model != Some(asset)
+            && state.retry.get(&id).is_none_or(|retry_at| Instant::now() >= *retry_at)
         {
-            if existing.owned && existing.model != Some(model_token) {
-                state.puppets.remove(&id);
-                release_puppet(base, player, id, existing, "remote model changed");
-                state.peer_blend.remove(&id);
+            if let Some(replacement) = spawn_peer_model(asset, at, heading) {
+                release_puppet(base, player, id, existing, "loaded remote model");
+                state.puppets.insert(id, replacement);
                 state.retry.remove(&id);
-            } else if !existing.owned
-                && state.retry.get(&id).is_none_or(|retry_at| Instant::now() >= *retry_at)
-            {
-                if let Some((entity, companion)) = crate::experiment::spawn_ped_model_at(model_token, at, heading) {
-                    release_puppet(base, player, id, existing, "loaded remote model");
-                    let handle = crate::vehicle::handle_of(companion);
-                    state.puppets.insert(id, Puppet { entity, companion, owned: true, model: Some(model_token), handle });
-                    state.retry.remove(&id);
-                    log::line(&format!("puppet: player {id} replaced stand-in with model {model_token:#x}"));
-                } else {
-                    state.retry.insert(id, Instant::now() + Duration::from_secs(3));
-                }
+                log::line(&format!("puppet: player {id} upgraded to asset {asset:#018x}"));
+            } else {
+                state.retry.insert(id, Instant::now() + Duration::from_secs(3));
             }
         }
         if !state.puppets.contains_key(&id) {
             if state.retry.get(&id).is_some_and(|t| Instant::now() < *t) {
                 continue;
             }
-            let spawned = match pv.model {
-                Some(model) => crate::experiment::spawn_ped_model_at(model, at, heading),
-                None => crate::experiment::spawn_ped_at(me, at, heading),
-            };
-            if let Some((entity, companion)) = spawned {
+            let spawned = pv.model.and_then(|asset| spawn_peer_model(asset, at, heading)).or_else(|| {
+                spawn_puppet(crate::experiment::ped_model_token(me)?, at, heading)
+            });
+            if let Some(puppet) = spawned {
+                let Puppet { entity, companion, model, .. } = puppet;
                 log::line(&format!(
                     "puppet: player {id} spawned {entity:#x} (comp {companion:#x})"
                 ));
-                let handle = crate::vehicle::handle_of(companion);
-                let model = pv.model.or_else(|| crate::experiment::ped_model_token(me));
-                state.puppets.insert(id, Puppet { entity, companion, owned: true, model, handle });
-                state.retry.remove(&id);
+                state.puppets.insert(id, puppet);
+                if pv.model.is_some() && model != pv.model {
+                    state.retry.insert(id, Instant::now() + Duration::from_secs(3));
+                    log::line(&format!("puppet: player {id} using the local model until their model is available"));
+                } else {
+                    state.retry.remove(&id);
+                }
             } else {
                 look(base, player, me, here, state);
                 let Some(walking) = &state.walking else { continue };
-                let taken: Vec<u64> = state.puppets.values().map(|p| p.entity).collect();
+                let taken: Vec<u64> = state.puppets.values().chain(state.ambient_peds.values()).map(|p| p.entity).collect();
                 match borrow(base, player, me, here, &taken, walking) {
                     Some((puppet, d, walking)) => {
                         let how = if walking { "walking" } else { "standing: no one nearby is walking" };
@@ -488,6 +686,11 @@ pub fn on_tick(base: u64, player: &Player, me: u64, here: [f32; 3]) {
             }
         }
     }
+    let pedestrian_assets = ambient_tick(state, base, player, set, me, here);
+    crate::native::retain_remote_model(|hash| {
+        vehicle_assets.contains(&hash) || pedestrian_assets.contains(&hash) || peers.iter().any(|peer| near.contains(&peer.id) && peer.model == Some(hash)
+            && state.puppets.get(&peer.id).is_none_or(|puppet| puppet.model != Some(hash)))
+    });
 }
 
 #[cfg(test)]

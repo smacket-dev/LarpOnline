@@ -85,13 +85,79 @@ If you already have an external UDP tunnel, configure it to forward to the game 
 | `--password YOUR_PASSWORD` | Requires a password in a private session. Players can add it to their INI. |
 | `--whitelist Alice,Bob` | Accepts only those player names. Combine it with a password to restrict access further. |
 | `--no-pvp` | Disables player damage. Include this for the public directory. |
+| `--profiles` | Enables private online position checkpoints in the `profiles` subfolder of the server data directory. |
+| `--race-course FILE` | Loads a street race course from a text file at startup. |
+| `--mission FILE` | Loads a cooperative mission with ordered rally areas. |
+| `--arenas FILE` | Loads event bounds, suppresses wanted-level changes inside them, and limits enabled PvP to players sharing an arena. |
+| `--shared-population` | Enables experimental replication of nearby pedestrians and traffic cars from one connected player. |
 | `status` and `list` | Show server state or connected players in the foreground console. |
 | `kick NAME` | Disconnects a player by name or ID. |
 | `ban NAME` and `unban IP` | Manage IP bans for the running server. |
 | `whitelist add NAME`, `whitelist remove NAME`, `whitelist list` | Manage the running server's whitelist. Persist it at startup with `--whitelist`. |
 | `say MESSAGE` | Sends a server announcement in chat. |
+| `door HEX_HASH open` or `door HEX_HASH close` | Requests movement for a registered, movable door. Requires matching client and server builds. |
 
 Use **Ctrl+C** to stop a foreground server. Run `larp-online-server --help` for the supported arguments. On its first launch, the server creates a self-signed certificate and a private key in the `--dir` folder. The Linux bundle includes sample systemd units for unattended startup. Those services run without an interactive console, so configure startup options in the unit and use the status probe for remote checks.
+
+For persistent private co-op, add `--profiles` to your server command and tell players to set a personal `profile_key` in their [client config](PLAYING.md#resume-your-position-on-a-private-server). While checkpoint updates are enabled, the server saves on-foot positions at most once every 15 seconds during play and saves the latest eligible position when a player leaves. A resume timeout protects the previous record until the player successfully resumes or enters `/checkpoint here`. Back up the `profiles` subfolder with the server identity. Use one data directory per running server. Public directory servers and guests use session-only progress.
+
+### Move a door
+
+1. Run the server in a foreground console and have players join with a matching client build.
+2. Find the hexadecimal registry hash for the movable door on the supported game build. If you already have a candidate hash, stand near the door and run `tools\send-larp-online-command.ps1 -ModDirectory PATH_TO_MODS -Command "door-status YOUR_HASH"` in a separate PowerShell window. Check the resulting line in `larp_online.log` beside the DLL. It reports whether the door has loaded physics.
+3. Type `door YOUR_HASH open` or `door YOUR_HASH close` in the **server** console. Give the door time to move. If a player is away from the door, their client waits until its physics loads.
+4. Run `door-status` with the same hash to check the result from nearby. Server console output confirms that the request was queued. Each new connection also receives the latest requested state for each door.
+
+The server tracks up to 16 doors per run and clears the list on restart. Returning to Story requests restoration of the original local target. These commands control movement. Locked doors and mission-controlled interiors need separate handling.
+
+### Share pedestrians and traffic
+
+Add `--shared-population` to the server command and use matching client and server builds. Have the player whose game should supply the shared population join first, then have everyone meet in the same area. The first player's game sends up to eight pedestrians and six cars. Each car can carry the models of its driver and passengers in the first eight seats. If the source player leaves, the server chooses a remaining player as the source.
+
+Each game also runs its local population. Traffic replicas share the car's movement and show its occupants. Taking over a traffic car and sharing reactions to interactions still require integration.
+
+### Set up an arena
+
+1. Choose an area for your race or PvP event. Record coordinates at opposite corners with `/race where`. Include enough vertical room for players and vehicles.
+2. Create a UTF-8 file with one arena per line. Put the name before the pipe, then the minimum X, Y, and Z and the maximum X, Y, and Z. This row illustrates the format.
+
+   ```text
+   Pier arena | 450 260 -2 490 290 12
+   ```
+
+3. Start the server with `--arenas .\arenas.txt` in PowerShell or `--arenas ./arenas.txt` on Linux. Keep your current settings and add `--race-course` if the arena will host a race.
+4. Join with a matching client, step into the arena, and check the entry notice. Both players must be inside the same arena for the server to accept a PvP hit. Keep `--no-pvp` for races with combat disabled. Wanted suppression applies inside the arena, and the game restores its previous setting on exit.
+
+### Create a street race
+
+1. Join your server and drive the route you want players to race. Stop at the start, each checkpoint, and the finish. Run `/race where` at each stop and record the vehicle's `x`, `y`, and `z` coordinates. This command also works before you enable a course.
+2. Create a UTF-8 text file called `course.txt`. Put the race name on the first line and one `x y z radius` row per stop. Write the start first and finish last. Include 2 to 64 rows, use a radius of 2 to 35 meters, and leave enough space that consecutive zones do not overlap. The coordinates below illustrate the format. Replace them with your own before starting the server.
+
+   ```text
+   Pier Sprint
+   100.0 200.0 6.0 15
+   160.0 200.0 6.0 10
+   160.0 250.0 6.0 10
+   ```
+
+3. Restart the server with `--race-course .\course.txt` in PowerShell or `--race-course ./course.txt` on Linux. Keep your existing server arguments. Share the start location and route landmarks with drivers so they can find the course in game.
+4. Have at least two players join with separate cars and follow the [racing instructions](PLAYING.md#race-with-friends). The server keeps the most recent standings until it restarts or another race finishes.
+
+### Create a cooperative mission
+
+1. Choose two or more locations the whole party can reach. At each location use `/race where` at opposite corners to record the coordinates. Allow enough height for stairs, uneven terrain, or vehicles. Give each location a recognizable name.
+2. Save a UTF-8 file called `mission.txt`. Put the mission title on the first line and write an objective on each following line. This example shows the file format. Replace the coordinates with your own.
+
+   ```text
+   Harbor patrol
+   Rally at the pier | 450 260 -2 490 290 12
+   Regroup by the warehouse | 510 300 -2 540 335 12
+   ```
+
+   The six numbers are `min_x min_y min_z max_x max_y max_z`. Each minimum must be below its corresponding maximum. The file supports 2 to 24 objectives. Names can use up to 48 UTF-8 bytes. Lines starting with `#` are comments.
+
+3. Restart the server with `--mission .\mission.txt` in PowerShell or `--mission ./mission.txt` on Linux. Share landmarks for the objectives with players.
+4. Have at least two players follow the [player mission instructions](PLAYING.md#run-a-cooperative-mission). One party runs the course at a time. All members must gather inside each objective together for three seconds, in the order listed in the file. The server keeps the last result until another run ends or the server restarts.
 
 ### Run unattended on Linux with systemd
 

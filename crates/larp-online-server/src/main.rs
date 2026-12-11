@@ -21,6 +21,8 @@ fn main() -> ExitCode {
     let mut bind: Option<String> = None;
     let mut dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
     let mut opts = ServerOptions::default();
+    let mut profiles = false;
+    let mut race_course = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -29,7 +31,9 @@ fn main() -> ExitCode {
                 println!(
                     "usage: larp-online-server [--bind ADDR:PORT] [--dir DIR] [--name NAME] [--public]\n\
                      \x20      [--relay TUNNEL_HOST:PORT] [--tunnel-address HOST:PORT] [--password PASS]\n\
-                     \x20      [--whitelist A,B,...] [--max-players N] [--no-pvp]"
+                     \x20      [--whitelist A,B,...] [--max-players N] [--no-pvp] [--profiles]\n\
+                     \x20      [--race-course COURSE_FILE] [--mission MISSION_FILE] [--arenas ARENA_FILE]\n\
+                     \x20      [--shared-population]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -37,6 +41,41 @@ fn main() -> ExitCode {
             "--dir" => dir = PathBuf::from(args.next().unwrap_or_default()),
             "--name" => opts.name = args.next().unwrap_or_default(),
             "--public" => opts.public = true,
+            "--profiles" => profiles = true,
+            "--shared-population" | "--shared-pedestrians" => opts.shared_pedestrians = true,
+            "--arenas" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--arenas requires a file path");
+                    return ExitCode::from(2);
+                };
+                match larp_online_net::arena::load(std::path::Path::new(&path)) {
+                    Ok(arenas) => opts.arenas = arenas,
+                    Err(error) => {
+                        eprintln!("arena file: {error}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--race-course" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--race-course requires a file path");
+                    return ExitCode::from(2);
+                };
+                race_course = Some(PathBuf::from(path));
+            }
+            "--mission" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--mission requires a file path");
+                    return ExitCode::from(2);
+                };
+                match larp_online_net::mission::MissionPlan::load(std::path::Path::new(&path)) {
+                    Ok(plan) => opts.mission_plan = Some(plan),
+                    Err(error) => {
+                        eprintln!("mission file: {error}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--relay" => opts.relay = Some(args.next().unwrap_or_default()),
             "--tunnel-address" | "--public-address" => opts.tunnel_address = Some(args.next().unwrap_or_default()),
             "--password" => opts.password = Some(args.next().unwrap_or_default()),
@@ -62,6 +101,18 @@ fn main() -> ExitCode {
         }
     }
 
+    if profiles {
+        opts.profile_directory = Some(dir.join("profiles"));
+    }
+    if let Some(path) = race_course {
+        match larp_online_net::race::Course::load(&path) {
+            Ok(course) => opts.race_course = Some(course),
+            Err(error) => {
+                eprintln!("race course {}: {error}", path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
     if let Err(reason) = validate_server_options(&opts) {
         eprintln!("configuration error: {reason}");
         return ExitCode::from(2);
@@ -97,6 +148,12 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Some(directory) = &opts.profile_directory {
+        if let Err(error) = std::fs::create_dir_all(directory) {
+            eprintln!("creating profile directory {}: {error}", directory.display());
+            return ExitCode::FAILURE;
+        }
+    }
     let identity = match tls::Identity::load_or_create(&dir) {
         Ok(i) => i,
         Err(e) => {
@@ -201,7 +258,7 @@ fn spawn_console(handle: server::ServerHandle) {
                 let arg = parts.next().unwrap_or("").trim();
                 match cmd.as_str() {
                     "help" | "?" => {
-                        println!("commands: status | list | kick <id|name> | ban <id|name|ip> | unban <ip> | whitelist <add|remove|list> | say <msg>");
+                        println!("commands: status | list | kick <id|name> | ban <id|name|ip> | unban <ip> | whitelist <add|remove|list> | say <msg> | door <hex-hash> <open|close>");
                     }
                     "status" => println!("{}", handle.status().to_json()),
                     "list" => {
@@ -227,6 +284,22 @@ fn spawn_console(handle: server::ServerHandle) {
                     "say" if !arg.is_empty() => {
                         let n = handle.say(arg);
                         println!("broadcast to {n} player(s)");
+                    }
+                    "door" => {
+                        let args: Vec<_> = arg.split_whitespace().collect();
+                        match args.as_slice() {
+                            [hash, state @ ("open" | "close")] => {
+                                let hash = hash.strip_prefix("0x").or_else(|| hash.strip_prefix("0X")).unwrap_or(hash);
+                                match u64::from_str_radix(hash, 16) {
+                                    Ok(hash) => match handle.set_door(hash, *state == "open") {
+                                        Ok(n) => println!("door {hash:#018x} {state} queued for {n} player(s)"),
+                                        Err(reason) => println!("door: {reason}"),
+                                    },
+                                    Err(_) => println!("door: expected a hexadecimal hash"),
+                                }
+                            }
+                            _ => println!("usage: door <hex-hash> <open|close>"),
+                        }
                     }
                     "whitelist" => {
                         let mut sub = arg.splitn(2, char::is_whitespace);

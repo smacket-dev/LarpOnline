@@ -11,12 +11,51 @@
 //!
 //! Little-endian throughout; strings are a `u8` length and UTF-8.
 
-pub const PROTOCOL: u16 = 8;
+pub const PROTOCOL: u16 = 16;
+pub const AMBIENT_LIMIT: usize = 8;
+pub const TRAFFIC_LIMIT: usize = 6;
+pub const TRAFFIC_SEATS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientPed {
+    pub id: u32,
+    pub model: u64,
+    pub position: [f32; 3],
+    pub heading: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrafficCar {
+    pub id: u32,
+    pub model: u64,
+    pub position: [f32; 3],
+    pub quat: [f32; 4],
+    pub velocity: [f32; 3],
+    /// Model asset hashes indexed by seat. Zero denotes an empty seat.
+    pub occupants: [u64; TRAFFIC_SEATS],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientFrame {
+    pub seq: u32,
+    pub peds: [Option<AmbientPed>; AMBIENT_LIMIT],
+    pub cars: [Option<TrafficCar>; TRAFFIC_LIMIT],
+}
+
+impl AmbientFrame {
+    pub fn follows(self, previous: u32) -> bool {
+        let delta = self.seq.wrapping_sub(previous);
+        delta != 0 && delta < 0x8000_0000
+    }
+}
+pub const MAX_MANAGED_DOORS: usize = 16;
+pub const MAX_VEHICLE_SEAT: u8 = 15;
 // Keep TLS negotiation stable so older clients can receive a version rejection in Hello.
 pub const ALPN: &[u8] = b"larp-online/1";
 pub const MAX_NAME: usize = 32;
 pub const MAX_CHAT_BYTES: usize = 200;
-const MAX_CONTROL_BYTES: usize = 520;
+pub const MAX_SECRET_ZONES: usize = 512;
+const MAX_CONTROL_BYTES: usize = 1 + 2 + 32 + 2 * (1 + u8::MAX as usize);
 
 pub fn valid_chat(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES && !text.chars().any(char::is_control)
@@ -51,7 +90,8 @@ pub fn valid_world(w: WorldState) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleState {
     pub id: u32,
-    pub model: u32,
+    /// Stable vehicle model asset hash, or zero when unavailable.
+    pub model: u64,
     pub seat: u8,
     pub position: [f32; 3],
     pub quat: [f32; 4],
@@ -63,12 +103,15 @@ pub struct VehicleState {
 pub struct LocalState {
     pub position: [f32; 3],
     pub heading: f32,
-    /// Opaque loaded game-model token, when the local ped model is verified.
-    pub model: Option<u32>,
+    /// Stable asset hash of the local character's model.
+    pub model: Option<u64>,
     pub weapon: u32,
     pub health: f32,
     pub combat_flags: u8,
     pub vehicle: Option<VehicleState>,
+    /// This state can replace the current online position checkpoint.
+    pub save_checkpoint: bool,
+    pub ambient: Option<AmbientFrame>,
 }
 
 /// A player's state as one snapshot.
@@ -79,8 +122,8 @@ pub struct State {
     pub position: [f32; 3],
     /// Radians.
     pub heading: f32,
-    /// Opaque loaded game-model token, when the peer model is verified.
-    pub model: Option<u32>,
+    /// Stable asset hash of the remote character's model.
+    pub model: Option<u64>,
     pub weapon: u32,
     pub health: f32,
     pub combat_flags: u8,
@@ -112,14 +155,20 @@ pub enum Control {
     SecretFound { id: u16, zone: u32 },
     DirectoryQuery,
     DirectoryStatus { protocol: u16, players: u8, max_players: u8 },
+    ProfileHello { protocol: u16, name: String, password: String, key: crate::profile::Key },
+    ProfileWelcome { id: u16, position: [f32; 3] },
+    Door { hash: u64, open: bool },
+    AmbientSource { id: u16 },
+    Arena(crate::arena::Arena),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Datagram {
     /// Client to server: my state.
-    Own(State),
+    Own { state: State, save_checkpoint: bool },
     /// Server to client: player `id`'s state.
     Peer { id: u16, state: State },
+    Ambient { source: u16, frame: AmbientFrame },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,7 +217,7 @@ impl Reader<'_> {
         let heading = self.f32()?;
         let model = match self.u8()? {
             0 => None,
-            1 => Some(self.u32()?),
+            1 => Some(u64::from_le_bytes(self.take()?)),
             _ => return Err(Malformed),
         };
         let weapon = self.u32()?;
@@ -181,12 +230,13 @@ impl Reader<'_> {
             0 => None,
             1 => {
                 let id = self.u32()?;
-                let model = self.u32()?;
+                let model = u64::from_le_bytes(self.take()?);
                 let seat = self.u8()?;
                 let vp = [self.f32()?, self.f32()?, self.f32()?];
                 let quat = [self.f32()?, self.f32()?, self.f32()?, self.f32()?];
                 let velocity = [self.f32()?, self.f32()?, self.f32()?];
-                if vp.iter().chain(&quat).chain(&velocity).any(|f| !f.is_finite())
+                if id == 0 || seat > MAX_VEHICLE_SEAT
+                    || vp.iter().chain(&quat).chain(&velocity).any(|f| !f.is_finite())
                     || quat.iter().map(|q| q * q).sum::<f32>() < 1e-6
                 {
                     return Err(Malformed);
@@ -321,6 +371,36 @@ impl Control {
                 out.extend_from_slice(&protocol.to_le_bytes());
                 out.extend_from_slice(&[*players, *max_players]);
             }
+            Control::ProfileHello { protocol, name, password, key } => {
+                out.push(16);
+                out.extend_from_slice(&protocol.to_le_bytes());
+                out.extend_from_slice(&key.0);
+                put_string(&mut out, name);
+                put_string(&mut out, password);
+            }
+            Control::ProfileWelcome { id, position } => {
+                out.push(17);
+                out.extend_from_slice(&id.to_le_bytes());
+                for axis in position {
+                    out.extend_from_slice(&axis.to_le_bytes());
+                }
+            }
+            Control::Door { hash, open } => {
+                out.push(18);
+                out.extend_from_slice(&hash.to_le_bytes());
+                out.push(u8::from(*open));
+            }
+            Control::AmbientSource { id } => {
+                out.push(19);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            Control::Arena(arena) => {
+                out.push(20);
+                put_string(&mut out, &arena.name);
+                for value in arena.min.into_iter().chain(arena.max) {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
         }
         out
     }
@@ -367,6 +447,33 @@ impl Control {
             }
             14 => Control::DirectoryQuery,
             15 => Control::DirectoryStatus { protocol: r.u16()?, players: r.u8()?, max_players: r.u8()? },
+            16 => Control::ProfileHello { protocol: r.u16()?, key: crate::profile::Key(r.take()?), name: r.string()?, password: r.string()? },
+            17 => {
+                let id = r.u16()?;
+                let position = [r.f32()?, r.f32()?, r.f32()?];
+                if id == 0 || !crate::profile::valid_position(position) {
+                    return Err(Malformed);
+                }
+                Control::ProfileWelcome { id, position }
+            }
+            18 => {
+                let hash = u64::from_le_bytes(r.take()?);
+                let state = r.u8()?;
+                if hash == 0 || state > 1 {
+                    return Err(Malformed);
+                }
+                Control::Door { hash, open: state == 1 }
+            }
+            19 => Control::AmbientSource { id: r.u16()? },
+            20 => {
+                let arena = crate::arena::Arena {
+                    name: r.string()?,
+                    min: [r.f32()?, r.f32()?, r.f32()?],
+                    max: [r.f32()?, r.f32()?, r.f32()?],
+                };
+                if !arena.is_valid() { return Err(Malformed); }
+                Control::Arena(arena)
+            }
             _ => return Err(Malformed),
         };
         r.end()?;
@@ -378,14 +485,44 @@ impl Datagram {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(24);
         match self {
-            Datagram::Own(s) => {
+            Datagram::Own { state, save_checkpoint } => {
                 out.push(0x10);
-                put_state(&mut out, s);
+                put_state(&mut out, state);
+                out.push(u8::from(*save_checkpoint));
             }
             Datagram::Peer { id, state } => {
                 out.push(0x11);
                 out.extend_from_slice(&id.to_le_bytes());
                 put_state(&mut out, state);
+            }
+            Datagram::Ambient { source, frame } => {
+                out.push(0x12);
+                out.extend_from_slice(&source.to_le_bytes());
+                out.extend_from_slice(&frame.seq.to_le_bytes());
+                out.push(frame.peds.iter().flatten().count() as u8);
+                for ped in frame.peds.iter().flatten() {
+                    out.extend_from_slice(&ped.id.to_le_bytes());
+                    out.extend_from_slice(&ped.model.to_le_bytes());
+                    for value in ped.position.into_iter().chain([ped.heading]) {
+                        out.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                out.push(frame.cars.iter().flatten().count() as u8);
+                for car in frame.cars.iter().flatten() {
+                    out.extend_from_slice(&car.id.to_le_bytes());
+                    out.extend_from_slice(&car.model.to_le_bytes());
+                    for value in car.position.into_iter().chain(car.quat).chain(car.velocity) {
+                        out.extend_from_slice(&value.to_le_bytes());
+                    }
+                    let mut occupied = 0u8;
+                    for (index, &model) in car.occupants.iter().enumerate() {
+                        if model != 0 { occupied |= 1 << index; }
+                    }
+                    out.push(occupied);
+                    for model in car.occupants.into_iter().filter(|&model| model != 0) {
+                        out.extend_from_slice(&model.to_le_bytes());
+                    }
+                }
             }
         }
         out
@@ -394,8 +531,64 @@ impl Datagram {
     pub fn decode(bytes: &[u8]) -> Result<Datagram, Malformed> {
         let mut r = Reader(bytes);
         let d = match r.u8()? {
-            0x10 => Datagram::Own(r.state()?),
+            0x10 => {
+                let state = r.state()?;
+                let save_checkpoint = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Malformed),
+                };
+                Datagram::Own { state, save_checkpoint }
+            }
             0x11 => Datagram::Peer { id: r.u16()?, state: r.state()? },
+            0x12 => {
+                let source = r.u16()?;
+                let seq = r.u32()?;
+                let count = usize::from(r.u8()?);
+                if count > AMBIENT_LIMIT { return Err(Malformed); }
+                let mut peds: [Option<AmbientPed>; AMBIENT_LIMIT] = [None; AMBIENT_LIMIT];
+                for index in 0..count {
+                    let id = r.u32()?;
+                    let model = u64::from_le_bytes(r.take()?);
+                    let position = [r.f32()?, r.f32()?, r.f32()?];
+                    let heading = r.f32()?;
+                    if id == 0 || model == 0 || !heading.is_finite()
+                        || !crate::profile::valid_position(position)
+                        || peds[..index].iter().flatten().any(|ped| ped.id == id)
+                    {
+                        return Err(Malformed);
+                    }
+                    peds[index] = Some(AmbientPed { id, model, position, heading });
+                }
+                let count = usize::from(r.u8()?);
+                if count > TRAFFIC_LIMIT { return Err(Malformed); }
+                let mut cars: [Option<TrafficCar>; TRAFFIC_LIMIT] = [None; TRAFFIC_LIMIT];
+                for index in 0..count {
+                    let id = r.u32()?;
+                    let model = u64::from_le_bytes(r.take()?);
+                    let position = [r.f32()?, r.f32()?, r.f32()?];
+                    let quat = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+                    let velocity = [r.f32()?, r.f32()?, r.f32()?];
+                    let occupied = r.u8()?;
+                    let mut occupants = [0; TRAFFIC_SEATS];
+                    for (seat, model) in occupants.iter_mut().enumerate() {
+                        if occupied & (1 << seat) != 0 {
+                            *model = u64::from_le_bytes(r.take()?);
+                            if *model == 0 { return Err(Malformed); }
+                        }
+                    }
+                    if id == 0 || model == 0 || !crate::profile::valid_position(position)
+                        || quat.iter().any(|value| !value.is_finite() || value.abs() > 1.01)
+                        || quat.iter().map(|value| value * value).sum::<f32>() < 0.5
+                        || velocity.iter().any(|value| !value.is_finite() || value.abs() > 250.0)
+                        || cars[..index].iter().flatten().any(|car| car.id == id)
+                    {
+                        return Err(Malformed);
+                    }
+                    cars[index] = Some(TrafficCar { id, model, position, quat, velocity, occupants });
+                }
+                Datagram::Ambient { source, frame: AmbientFrame { seq, peds, cars } }
+            }
             _ => return Err(Malformed),
         };
         r.end()?;
@@ -430,7 +623,7 @@ mod tests {
 
     const V: VehicleState = VehicleState {
         id: 0x0001_0007,
-        model: 0x0b00_1d04,
+        model: 0xf0ab_4321_0b00_1d04,
         seat: 0,
         position: [-6727.5, 4202.25, 2.0],
         quat: [0.0, 0.0, 0.0, 1.0],
@@ -440,7 +633,7 @@ mod tests {
         seq: 7,
         position: [-6727.5, 4202.25, 2.0],
         heading: 1.5,
-        model: Some(0x1234),
+        model: Some(0xaabb_ccdd_0000_1234),
         weapon: UNARMED_HASH,
         health: 120.0,
         combat_flags: COMBAT_AIM,
@@ -450,7 +643,7 @@ mod tests {
         seq: 8,
         position: [-6727.5, 4202.25, 2.0],
         heading: 1.5,
-        model: Some(0x5678),
+        model: Some(0x8877_6655_0000_5678),
         weapon: 0x1b06_d571,
         health: 95.5,
         combat_flags: COMBAT_AIM | COMBAT_FIRE,
@@ -469,6 +662,7 @@ mod tests {
             Control::Chat { id: 9, name: "Lucía".into(), text: "I’m here".into() },
             Control::SetWorld(WorldState { hour: 21, minute: 30, weather: 0xb677829f }),
             Control::World(WorldState { hour: 6, minute: 15, weather: 0x614a1f91 }),
+            Control::Door { hash: 0xdef9a8de748b891a, open: true },
             Control::SendHit { target: 2, weapon: 0x1b06_d571, amount: 25.0 },
             Control::Hit { attacker: 1, target: 2, weapon: 0x1b06_d571, amount: 25.0 },
             Control::FoundSecret { zone: 0xe36c_bedd },
@@ -489,9 +683,9 @@ mod tests {
     fn datagrams_round_trip() {
         let no_model = State { model: None, ..S };
         for d in [
-            Datagram::Own(S),
-            Datagram::Own(SV),
-            Datagram::Own(no_model),
+            Datagram::Own { state: S, save_checkpoint: true },
+            Datagram::Own { state: SV, save_checkpoint: false },
+            Datagram::Own { state: no_model, save_checkpoint: false },
             Datagram::Peer { id: 2, state: S },
             Datagram::Peer { id: 2, state: SV },
             Datagram::Peer { id: 2, state: no_model },
@@ -501,8 +695,52 @@ mod tests {
     }
 
     #[test]
+    fn traffic_frame_preserves_car_model_transform_and_velocity() {
+        let mut occupants = [0; TRAFFIC_SEATS];
+        occupants[0] = 0xaabb_ccdd_1122_3344;
+        occupants[TRAFFIC_SEATS - 1] = 0x4433_2211_ddcc_bbaa;
+        let car = TrafficCar { id: 7, model: V.model, position: V.position, quat: V.quat, velocity: V.velocity, occupants };
+        let mut frame = AmbientFrame { seq: 4, peds: [None; AMBIENT_LIMIT], cars: [None; TRAFFIC_LIMIT] };
+        frame.cars[0] = Some(car);
+        let message = Datagram::Ambient { source: 1, frame };
+        assert_eq!(Datagram::decode(&message.encode()), Ok(message));
+
+        for invalid in [
+            TrafficCar { id: 0, ..car },
+            TrafficCar { quat: [4.0; 4], ..car },
+            TrafficCar { velocity: [f32::NAN, 0.0, 0.0], ..car },
+        ] {
+            frame.cars[0] = Some(invalid);
+            assert_eq!(Datagram::decode(&Datagram::Ambient { source: 1, frame }.encode()), Err(Malformed));
+        }
+        frame.cars[0] = Some(car);
+        frame.cars[1] = Some(car);
+        assert_eq!(Datagram::decode(&Datagram::Ambient { source: 1, frame }.encode()), Err(Malformed));
+
+        frame.peds = std::array::from_fn(|index| Some(AmbientPed {
+            id: 1 + index as u32, model: car.model, position: car.position, heading: 0.0,
+        }));
+        frame.cars = std::array::from_fn(|index| Some(TrafficCar {
+            id: 1 + index as u32, occupants: [car.model; TRAFFIC_SEATS], ..car
+        }));
+        let full = Datagram::Ambient { source: 1, frame };
+        let bytes = full.encode();
+        assert!(bytes.len() < 1000);
+        assert_eq!(Datagram::decode(&bytes), Ok(full));
+    }
+
+    #[test]
+    fn rejects_vehicle_snapshots_without_a_valid_seat_and_identity() {
+        for vehicle in [VehicleState { seat: MAX_VEHICLE_SEAT + 1, ..V }, VehicleState { id: 0, ..V }] {
+            let state = State { vehicle: Some(vehicle), ..SV };
+            let frame = Datagram::Own { state, save_checkpoint: false };
+            assert_eq!(Datagram::decode(&frame.encode()), Err(Malformed));
+        }
+    }
+
+    #[test]
     fn rejects_unknown_model_presence_flag() {
-        let mut bytes = Datagram::Own(S).encode();
+        let mut bytes = Datagram::Own { state: S, save_checkpoint: false }.encode();
         bytes[21] = 2;
         assert_eq!(Datagram::decode(&bytes), Err(Malformed));
     }
@@ -511,10 +749,10 @@ mod tests {
     fn rejects_garbage() {
         assert_eq!(Datagram::decode(&[]), Err(Malformed));
         assert_eq!(Datagram::decode(&[0x10, 1, 2]), Err(Malformed));
-        let mut extra = Datagram::Own(S).encode();
+        let mut extra = Datagram::Own { state: S, save_checkpoint: false }.encode();
         extra.push(0);
         assert_eq!(Datagram::decode(&extra), Err(Malformed));
-        let mut nan = Datagram::Own(S).encode();
+        let mut nan = Datagram::Own { state: S, save_checkpoint: false }.encode();
         nan[5..9].copy_from_slice(&f32::NAN.to_le_bytes());
         assert_eq!(Datagram::decode(&nan), Err(Malformed));
         assert_eq!(Control::decode(&[1, 1, 0, 5, b'a']), Err(Malformed));

@@ -1,7 +1,25 @@
 # Larp Online design draft
 
+## Protocol 9 character assets
+
+Player snapshots carry the 64-bit model asset hash. Each game resolves it to its own model registry token and checks the registry entry's identity and type. A live bot switched between two resident assets, and the client spawned the new character before removing the old one. It later removed the replacement after snapshots stopped. Unknown and unavailable assets keep the existing fallback. Protocol 9 requires matching client and server builds. A protocol 8 bot received an explicit version-mismatch reply from the protocol 9 server.
+
+With protocol 10, a loopback peer advertised a registered model absent from the isolated game's memory, then changed to a second absent model while connected. Both models streamed in during free roam. The game replaced the fallback and then the first model, released the requests on the originating script, and removed the character when snapshots stopped. The game returned to Story with all 13 regular save file hashes intact. Visual checks with two human players remain in the playtest checklist.
+
+Protocol 11 carries each vehicle's 64-bit model asset hash. The client resolves supported automobile models in its own registry and waits for the matching asset before creating a vehicle that players can board. A passenger's snapshot of a remote vehicle preserves the originating model hash. In isolated free roam, the client streamed two cold automobile models in separate runs. It spawned the matching vehicle, streamed the same driver's character through the shared queue, and released both requests. The second run confirmed that both entities disappeared while snapshots paused, reappeared after resume, and cleared on return to Story. A network observer then received the full model hash and driver seat from a real game client. A saved-profile resume timed out during the inbound test setup. The tests verified vehicle replication independently and preserved all 13 regular Story save file hashes.
+
+Protocol 12 separates normal player updates from permission to replace the private checkpoint. The isolated client joined while seated, timed out, and resumed sending snapshots. After leaving, the saved record compared byte for byte with the original. A second timeout followed by `/checkpoint here` replaced that record with the next on-foot position. The client later resumed at that checkpoint from a different part of the map and returned to its Story location when it left. The 13 regular Story save files retained their hashes.
+
+In the isolated vehicle handoff test, a real game rode in the bot's car and took the driver's seat after the bot stopped sending snapshots. The bot saw the same vehicle ID and model hash before and after the seat change. When the bot resumed, the local driver retained transform control. In a separate run, the bot switched directly to a passenger seat while connected. Replacing the remote character released its driver task without recreating the car. The local game took the driver seat using the diagnostic seat command and sent both seat assignments under the same vehicle ID and model hash. All 12 current regular Story save files kept their hashes. The two-human playtest still needs to verify the swap using normal controls.
+
+The bytecode interpreter runs inside a short-lived TLS binding at `t+0x03de2048`. The observed interpreter worker reported a script whose engine `IsActive` predicate returns false. The engine constructs a separate scope with `t+0x00066080` and tears it down with `t+0x00065fd0` around the virtual update at `t+0x03dec23a`. A live trace confirmed that update in free roam. The mod checks the title's own TLS thread accessor and active-thread query at the verified concrete vtable slot. Both must report the script being updated before the mod calls the model loader. A live free-roam check confirmed that using the title's accessor resolves the active context where the earlier mod-side TLS read missed it.
+
+A nested scope experiment produced a holder for the expected script but the title's TLS still differed at the hook. The isolated runtime then hit the interpreter's script-stack check at `t+0x03de1ff3`. The mod no longer enters a nested scope. Remote model requests expire after 15 seconds. An expired asset waits 30 seconds before retrying. In a follow-up live run with two bots, the first asset expired and the second queued 0.38 seconds later. Both peers kept their fallback characters, and exiting online restored the story position.
+
 ## Protocol 8 playtest — 2026-12-10
 
+- Vehicle control now uses the same tie-breaker for simultaneous driver claims across clients. If the remote driver stops reporting, a locally occupied proxy releases its pinned transform and remains available to the passenger. Regression tests cover the conflict and controller loss. The two-player vehicle test still needs a live run.
+- Region reports now remain pending until the server echoes the event, even if the player leaves the bounds before the acknowledgment. Retries are paced, and the server acknowledges duplicates without relaying them twice to other players. Session and peer cleanup bound the duplicate tracking. The native game completion event is still open.
 - An isolated Series X client joined a pinned loopback server, exchanged chat with a bot, entered free roam, and sent movement snapshots. The game blocked a story-save write while online. Switching to story restored the recorded position and the bot saw the clean leave.
 - After rejoining, a nearby bot created an owned remote character. A six-second snapshot pause despawned it after roughly a second, and updates from the same peer spawned its replacement. The client rendered the overlay surface and its clock and weather commands set 17:45 and rain. The bot received both world updates.
 - A vehicle bot spawned a native vehicle proxy and its driver. With a six-second pause, the driver despawned, remote control was released, and the proxy was deleted. Both spawned again after the same peer resumed sending snapshots.
@@ -16,12 +34,16 @@ The Windows x64 playtest setup is in [PLAYTEST.md](PLAYTEST.md). The live tests 
 - A Series X game client on an isolated save profile joined a fingerprint-pinned local relay, received position updates from a bot, exchanged chat with it, and left cleanly. The original story profile was outside the test runtime.
 - The ambient-class factory path (`CreatePed`, flag 0) spawned owned characters in free roam. A five-second snapshot pause removed the character after roughly one second and spawned a replacement on the same peer connection. Leaving removed the last character and restored the story position. A separate read of the owned character's position tracked the bot's circle without a jump at a coordinate-cell boundary.
 - A bot driving on the local relay produced both a native vehicle proxy and an owned character. Both went away during a pause, came back on resume, and were removed on return to story. Two-human riding and driver handoff still need a live check.
+- Protocol 13 shares up to eight pedestrians from a server-selected source when `--shared-pedestrians` is enabled. The server only accepts fresh snapshots from that source and checks their distance from the source's last player position. A three-client loopback test covered source succession. One isolated game created and removed a bot-supplied pedestrian across a snapshot pause, then removed it on return to Story. In the other direction, a network observer received a pedestrian created by the game's local spawn diagnostic. Natural population in a busy area, duplicate population, and the cost of sampling the entity pool still need live testing.
+- Protocol 14 adds up to six nearby automobiles to the same source stream under `--shared-population`. Traffic cars use their own replica state, outside the player vehicle ID space. The receiver streamed the requested car, removed it when snapshots paused, recreated it when they resumed, and removed it on return to Story. A network observer received a parked car from the isolated game's own vehicle pool. Both runs preserved the 12 regular Story save file hashes. Natural moving traffic, driver and passenger replication, interaction with traffic replicas, and busy-area performance remain open.
+- Protocol 15 shares occupant models for the first eight seats in each replicated traffic car. The source checks the title's native seat lookup and sends each model in its seat index. The receiving game resolves models locally and creates the occupants in those seats, removing them before deleting a traffic car. The isolated game seated a bot-supplied driver and passenger in seats 0 and 1, recreated both after a pause, and removed them on return to Story. A network observer also received the diagnostic driver of a car from the game's vehicle pool. Both runs preserved the 12 regular Story save files. Individual seat changes in natural moving traffic, interactions with traffic replicas, and busy-area performance still need verification.
+- The population source now reads pedestrian vtables and positions in blocks of up to 64 KiB. It falls back to individual records if a block contains an unreadable page. Seven free-roam comparisons with `population-scan-compare` found identical candidate sets of 15 to 18 entities. The median candidate scan fell from 0.192 ms to 0.059 ms. The observer received both the diagnostic pedestrian and a second pedestrian from the source game. This measurement covers candidate scanning. The full per-frame impact in busy areas still needs testing.
 - The game accepted clock and weather commands for 17:45 and rain. The bot received the same values over the relay. The overlay initialized on the game window and F9 toggled it; the refreshed viewport-aware renderer is installed but needs a game restart and visual check. On-screen gait and applying world state on a second game client still need a human check.
 - The relay, server status query, and pinned client have loopback coverage. A client can browse a configured HTTPS list and join a numbered entry. A hosted GitHub list and its maintenance workflow still need a publication destination.
 - The packaged build repeated the pinned join, chat, and clean leave. In free roam it joined a numbered entry from a local list, removed and recreated the moving vehicle and character after a snapshot pause, then removed both on return to story before restoring the player's position. The source extracted from the package passed all 52 release tests.
 - A local passenger test used a spawned vehicle and the packaged build. The game's seat query confirmed the local character in seat 1, then confirmed the vehicle and seat cleared on exit. The test vehicle was deleted afterward. A single game process committed about 24 GiB with about 12 GiB of system commit headroom, so a second Series X game client was outside this playtest.
 - Public-readiness hardening now caps a world at eight players, bounds per-IP rate-limit state, throttles status probes, authenticates relay registration with a challenge and shared HMAC token, and rejects public PvP until hit validation is server-authoritative. The client also rejects server-list entries advertising more than eight players. These checks are source-verified but still need a Windows release test; they do not publish or host a list.
-- Player snapshots now carry the validated loaded-model token and remote owned peds use that model when it is already loaded. If it is not loaded, the existing nearby-person stand-in remains the fallback; model streaming and visual fidelity still need a live game check.
+- Player snapshots carry the model token. The client prefers its loaded copy of the peer's model, falls back to an owned character with the local model, and borrows a nearby person only if it cannot spawn either model. An existing puppet remains until its replacement can spawn. Two bots exercised an initially unloaded model and a mid-session switch to an unloaded model. Both kept their original owned puppet and despawned on exit. Native model streaming and visual fidelity remain open.
 
 The notes below record earlier prototypes and experiments.
 
@@ -128,9 +150,16 @@ independent, and a player switches either way whenever they like, without restar
 - **Online** joins a server. Going online remembers where the player was in story; going back to story
   leaves the server (the others see the player go), removes the other players' puppets, and puts the
   player back where story left off.
-- **Separate progress.** Online state belongs to the server, per player: character, position, later
-  money and items. The story save must not change while online: the mod will block saving while online
-  (the save path is still to be found, by the same watchpoint method as the set-matrix).
+- **Separate progress.** The private server can store a player's on-foot position under an opt-in
+  profile key. A player resumes the checkpoint over a pinned connection, and story save writes
+  remain blocked during online mode. Character selection, money, inventory, and public account
+  persistence are still open. An isolated game verified the return to story, online checkpoint
+  resume across a server restart, and 13 unchanged original save and storage files. The game
+  sometimes reverted entity matrix-only writes. The mod now places the on-foot companion and
+  waits for later ticks to confirm arrival. Joining during the scripted opening can capture a story
+  position the character cannot return to once the scene advances. This stalled restoration in one
+  isolated test. The same profile passed when joined from controllable free roam. Two-game acceptance
+  and long-distance resumes remain open.
 - **Switching today:** `online` / `story` in `larp_online.cmd`, and `mode = story | online` in
   `larp_online.ini` for the start. To switch relays during play, return to story, save the updated
   address and fingerprint in `larp_online.ini`, and issue `online` again. A hotkey and in-game menu
@@ -272,8 +301,8 @@ acceptance is pending, and entry into a load-bound is not yet verified as equiva
 actual secret-completion event. W1-W4 and W6 still need verified game hooks and playtests. The
 heuristic scan's candidate at RVA `0x55dcc0c` is C runtime cleanup registration. Following its callee
 through the import table reaches `_crt_atexit` and `_register_onexit_function`, which rules out that
-path for W7. The native-hash map and a safe call path are still open. These external
-prerequisites are not marked complete by code-only tests. On Windows x64,
+path for W7. The build-specific native wrapper map is now available through the offline scanner
+below. The script-thread call path still needs in-game validation. On Windows x64,
 `cargo check --workspace --all-targets --locked` and `cargo test --workspace --locked` pass.
 
 **M5 UI boundary.** The current overlay is a separate, click-through Win32 layered surface. It uses
@@ -283,6 +312,34 @@ do not call them through guessed hashes or offsets. Replacing status/control hin
 remains follow-up work after W7 maps a safe game-thread call path. The renderer now accounts for a
 centered widescreen viewport in a portrait client window, constrains panels to the safe area, and logs
 the first successful layered presentation or a Win32 presentation error.
+
+#### W7 native wrapper verification
+
+On the supported Xbox Series master executable, `larp-online-scan` matched 6,818 unique native wrappers in the x64 exception directory. It decodes the diagnostic branch, checks that the hash is written through the argument pointer, and requires the branch to return to the function's normal body. The scanner prints only hashes and RVAs. [GTAVI-Native-Database runtime notes](https://github.com/RAGEngineer/GTAVI-Native-Database/blob/main/docs/RUNTIME_SETUP.md)
+
+```powershell
+cargo run --release --locked -p larp-online-scan -- PATH_TO_GAME_EXE --native-stubs 582C0998B0981713 03F702CB2068322B F6740262543ACD06 85651925A68983A5
+```
+
+| Native | Verified wrapper RVA | Scope |
+|---|---:|---|
+| `MISC::GET_GAME_TIMER` | `0x03e85810` | Read-only ABI probe. The timer routine reads one clock global. [Native reference](https://gta6.gg/natives/0x582C0998B0981713/) |
+| `OBJECT::DOOR_SYSTEM_GET_IS_PHYSICS_LOADED` | `0x03cd02b0` | W2 door readiness verified in live free roam. [Native reference](https://gta6.gg/natives/0x03F702CB2068322B/) |
+| `OBJECT::IS_DOOR_CLOSED` | `0x03cd3fe0` | W2 closed-state query verified in live free roam. [Native database](https://github.com/RAGEngineer/GTAVI-Native-Database/blob/main/natives.txt) |
+| `PLAYER::GET_PLAYER_WANTED_LEVEL` | `0x03e885a0` | W4 wanted-level candidate. [Native reference](https://gta6.gg/natives/0xF6740262543ACD06/) |
+| `STREAMING::REQUEST_IPL_HASH` | `0x04469f30` | W6 interior streaming candidate. [Native reference](https://gta6.gg/natives/0x85651925A68983A5/) |
+
+The script-thread TLS accessor, thread lookup, and update routine signatures match at RVAs `0x04f61f00`, `0x04f61f4f`, and `0x04f677a0`. The accessor uses TLS offset `0x1478`. The mod leaves that TLS state alone. The local `native-timer` diagnostic matched the title clock at 28,531 ms from a free-roam game tick. Read-only sampling also confirmed that all 59 signature bytes in the mapped wrapper and callee match the executable on disk. The door, wanted-level, and IPL wrappers share a lock around the engine call. Validate those operations in a script-thread context before using them in features.
+
+The class layout labels `scrThread + 0x378` as a streaming engine pointer. The native runtime notes use a non-null value at that offset to select an active thread. On Larp v1.3.0-local, the mapped image redirected the title's TLS access to slot 19. The read-only `script-context` diagnostic decoded that slot from Larp's load thunk. In free roam, there was no active script on the existing game tick. The thread table had 27 live entries, 18 with a streaming engine pointer, zero unmatched identities, and a capacity of 64. This establishes which pointer and table Larp is using and leaves script ownership untouched. A live execute watch found the scheduler candidate invoked from the call ending at `t+0x2e7b1e9` on a different OS thread from the game tick. The TLS accessor ran on several worker threads. The streaming engine field alone does not identify the thread executing a native. [GTAVI-Classes thread layout](https://github.com/RAGEngineer/GTAVI-Classes/blob/main/script/scrThread.hpp) · [Native runtime setup](https://github.com/RAGEngineer/GTAVI-Native-Database/blob/main/docs/RUNTIME_SETUP.md)
+
+The local `script-hash` command observes the engine's active-thread query at `t+0x04f61e80`. It runs only after the original query returns a nonzero ID that agrees with title TLS. The verified hash implementation at `t+0x020f36c0` returned `0x5b5eeffe` for script 8 twice, matching the independently read script object. The mod does not set the active thread. Calling the implementation directly avoids nesting the wrapper lock.
+
+The local `script-model HEX_TOKEN` command looks up the 64-bit asset hash from the registered model referenced by the 32-bit factory token. The title's `GET_ENTITY_MODEL` implementation uses the same mapping. The model-request implementation resolves the streaming engine from the active script's `+0x378` field. The isolated game rejected an invalid token, recognized a resident model, and loaded and released a previously absent model on the originating script in free roam. The online path holds one request at a time. It keeps the asset requested through game-thread character creation and releases the request on the originating script when the character has been created or the asset is no longer needed. [Native database](https://github.com/RAGEngineer/GTAVI-Native-Database/blob/main/natives.txt)
+
+The local `door-status [HEX_HASH]` command calls the two verified read-only door wrappers on the gameplay tick. Without a hash it scans the supported build's door registry for an entry with loaded physics. In live free roam the command found a loaded closed door, repeated that result using its full hash, reported a second loaded door as open, and reported an unknown hash as unavailable.
+
+The local `door-set HEX_HASH open|close` command resolves a registered door with loaded physics and uses the game’s door-movement routine. The isolated client opened a closed door and closed it again. Separate queries confirmed both changes on later ticks. The world features section documents the server-console tests and the remaining door checks.
 
 ### World features (after M3; each needs the native layer)
 
@@ -302,6 +359,16 @@ lead is unverified until we see it in game.
 
 W7 helps M2 and M3 directly, so do it first. W5 is the cheapest feature after that. W1 is
 the biggest online win.
+
+W1 has a host-authored street race mode over the existing game connection. The server validates that two drivers are staged in separate vehicles, runs the countdown, checks ordered gates against driver snapshots, and reports timed finishes and DNFs. A two-client QUIC test covers this flow. In-game race verification and integration with the title's built-in activities are still open. [Course setup](docs/HOSTING.md#create-a-street-race)
+
+W6 has host-authored cooperative rally missions in reachable locations. The server checks fresh movement from every party member and requires three seconds together at each ordered objective. A two-client QUIC test covers progression, result lookup and party failure on disconnect. The running game verified mission status, joining, the minimum-party check, leaving and returning to Story. A client and a test bot reached both objectives in 6.7 seconds. Two isolated game clients on the same PC completed an overlapping test course in 10.3 seconds. Both received the next objective and the final result. The second objective waited for the host to cross its boundary. Both games returned to their own Story locations, and all 12 regular Story files matched the same-run baseline. An ordinary route on separate PCs, interior loading, private instances and scripted objectives remain open. [Mission setup](docs/HOSTING.md#create-a-cooperative-mission)
+
+W4 has host-defined three-dimensional arenas in protocol 16. The server sends the bounds on join and checks both players' positions before accepting a PvP hit. The client applies the title's wanted-suppression flag inside and restores its original value on leaving the area or the session. The isolated game confirmed both flag transitions, and 12 regular Story save files kept their hashes. The loopback integration test confirmed PvP enforcement. Wanted behavior on entering a naturally restricted map area and two-human event play remain in the acceptance checklist. [Wanted native reference](https://gta6.gg/natives/0xC6E004E4798B2EC7/)
+
+W2 has a protocol 10 server console command for moving registered doors. The server retains up to 16 requested states for the run and replays them to later connections. The game defers changes until physical streaming is ready and retains the first local movement target for restoration on disconnect. Lock and mission-script handling remain open. [Door commands](docs/HOSTING.md#move-a-door)
+
+An isolated game opened and closed a streamed door from the server console. It restored the original closed state on return to Story. A second run verified replay of a command entered before the game joined and restoration after a server process exited without closing the connection cleanly. The 13 regular Story save files retained their baseline hashes. Streaming and restoration with two live game instances remain in the [playtest checklist](PLAYTEST.md#verify-a-server-controlled-door).
 
 ## Ground rules
 

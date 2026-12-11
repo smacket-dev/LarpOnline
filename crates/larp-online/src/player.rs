@@ -15,10 +15,15 @@ use crate::log;
 
 pub fn read<const N: usize>(addr: u64) -> Option<[u8; N]> {
     let mut buf = [0u8; N];
+    read_into(addr, &mut buf).then_some(buf)
+}
+
+/// Reads one bounded region of the current process.
+pub(crate) fn read_into(addr: u64, buf: &mut [u8]) -> bool {
     let mut got = 0usize;
     // SAFETY: the buffer's length is passed; a bad address fails the call.
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const _, buf.as_mut_ptr().cast(), N, &mut got) };
-    (ok != 0 && got == N).then_some(buf)
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut got) };
+    ok != 0 && got == buf.len()
 }
 
 pub fn qword(addr: u64) -> Option<u64> {

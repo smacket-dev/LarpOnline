@@ -156,6 +156,7 @@ fn identify(base: usize, name: &str) {
                 let title = base as u64;
                 crate::watch::set_title(title);
                 crate::experiment::init(title, &player);
+                crate::native::init(title);
                 crate::world::init(title, &player);
                 crate::combat::init(title, &player);
                 crate::save::install(title, &player);

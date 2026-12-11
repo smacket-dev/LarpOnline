@@ -4,18 +4,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use larp_online_net::proto::VehicleState;
+use larp_online_net::proto::{MAX_VEHICLE_SEAT, TRAFFIC_LIMIT, TRAFFIC_SEATS, TrafficCar, VehicleState};
 
 use crate::builds::Player;
 use crate::online::PeerView;
-use crate::experiment::{PED_SEAT, PED_VEHICLE, PUT_PED_IN_VEH, VEHICLE_BASE, VEH_SEAT_INFO, despawn_vehicle, first_loaded_veh_model, is_loaded_veh_model, set_matrix_full, spawn_vehicle_at};
+use crate::experiment::{PED_SEAT, PED_VEHICLE, PUT_PED_IN_VEH, VEHICLE_BASE, VEH_SEAT_INFO, automobile_token_for_asset, despawn_vehicle, first_loaded_veh_model, is_loaded_veh_model, set_matrix_full, spawn_vehicle_at, vehicle_asset_hash};
 use crate::log;
 use crate::player::{heading_from_quat, matrix_to_quat, qword, quat_to_matrix, read, unpack};
+use crate::puppet::{Puppet, release_puppet, spawn_peer_model};
 
 type PutPedInVehFn = unsafe extern "system" fn(u64, u64, i32, u64, f32);
 type PedVehicleFn = unsafe extern "system" fn(u32) -> u64;
 type VehSeatInfoFn = unsafe extern "system" fn(u32) -> u64;
 type PedSeatFn = unsafe extern "system" fn(u64, u64) -> i32;
+type SeatOccupantFn = unsafe extern "system" fn(u64, u32) -> u64;
 type Ecs47Fn = unsafe extern "system" fn(u32) -> u64;
 type Clear47VehFn = unsafe extern "system" fn(u64, u64);
 type Set47FlagFn = unsafe extern "system" fn(u64, u32, u8);
@@ -25,6 +27,13 @@ type ClearSeatPendingFn = unsafe extern "system" fn(u64, u64);
 const GRACED_ORPHAN: Duration = Duration::from_secs(2);
 const SHOW_WITHIN: f32 = 120.0;
 const HIDE_BEYOND: f32 = 140.0;
+const SEAT_OCCUPANT: u64 = 0x04db_6390;
+const SEAT_OCCUPANT_ENTRY: [u8; 54] = [
+    0x83, 0xfa, 0x0f, 0x77, 0x5f, 0x89, 0xd0, 0x8b, 0x54, 0x81, 0x44, 0x48, 0x81, 0xfa,
+    0xff, 0xff, 0x01, 0x00, 0x75, 0x03, 0x31, 0xc0, 0xc3, 0x48, 0x8b, 0x0d, 0x6a, 0x05,
+    0xe0, 0x05, 0x89, 0xd0, 0x81, 0xe2, 0x00, 0x00, 0xfe, 0xff, 0x25, 0xff, 0xff, 0x01,
+    0x00, 0x4c, 0x8b, 0x41, 0x28, 0x45, 0x8b, 0x04, 0x80, 0xc4, 0x62, 0x38,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VehicleEntity {
@@ -35,12 +44,13 @@ struct VehicleEntity {
 
 impl VehicleEntity {
     fn read(comp: u64) -> Option<Self> {
-        if read::<1>(comp + 0x30) != Some([2]) {
+        let bytes = read::<0xa0>(comp)?;
+        if bytes[0x30] != 2 {
             return None;
         }
-        let ent = qword(comp + 0x38).filter(|&e| e != 0)?;
-        let handle = handle_of(comp);
-        (handle != 0).then_some(Self { comp, ent, handle })
+        let ent = u64::from_le_bytes(bytes[0x38..0x40].try_into().unwrap());
+        let handle = u32::from_le_bytes(bytes[0x9c..0xa0].try_into().unwrap());
+        (ent != 0 && handle != 0).then_some(Self { comp, ent, handle })
     }
 
     fn is_live(self) -> bool {
@@ -55,13 +65,14 @@ impl VehicleEntity {
 struct VehicleBinding {
     entity: VehicleEntity,
     proxy: bool,
+    proxy_asset: u64,
     controller: Option<u16>,
     last_seen: Instant,
 }
 
 impl VehicleBinding {
     fn new(entity: VehicleEntity, proxy: bool, now: Instant) -> Self {
-        Self { entity, proxy, controller: None, last_seen: now }
+        Self { entity, proxy, proxy_asset: 0, controller: None, last_seen: now }
     }
 
     fn release_control(&mut self, id: u32) {
@@ -77,6 +88,16 @@ impl VehicleBinding {
             self.entity = entity;
         }
     }
+
+    fn update_presence(&mut self, id: u32, occupied_here: bool, remote_nearby: bool, now: Instant) -> bool {
+        if !remote_nearby {
+            self.release_control(id);
+        }
+        if occupied_here || remote_nearby {
+            self.last_seen = now;
+        }
+        self.proxy && now.duration_since(self.last_seen) >= GRACED_ORPHAN
+    }
 }
 
 #[derive(Default)]
@@ -85,6 +106,25 @@ struct State {
     local_owner: u16,
     next_seq: u16,
     retry: HashMap<u32, Instant>,
+    traffic: HashMap<u32, TrafficReplica>,
+}
+
+struct TrafficReplica {
+    entity: VehicleEntity,
+    model: u64,
+    target: (u32, TrafficCar, Instant),
+    occupants: [Option<Puppet>; TRAFFIC_SEATS],
+    next_occupant_attempt: [Option<Instant>; TRAFFIC_SEATS],
+}
+
+impl TrafficReplica {
+    fn clear_occupants(&mut self, base: u64, player: &Player) {
+        for occupant in &mut self.occupants {
+            if let Some(puppet) = occupant.take() {
+                release_puppet(base, player, 0, puppet, "shared traffic occupant removed");
+            }
+        }
+    }
 }
 
 impl State {
@@ -134,12 +174,6 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 pub(crate) fn handle_of(comp: u64) -> u32 {
     read::<4>(comp + 0x9c).map(u32::from_le_bytes).unwrap_or(0)
-}
-
-fn model_token(comp: u64) -> Option<u32> {
-    let model = qword(comp + 0x20)?;
-    let token = u32::from_le_bytes(read::<4>(model + 0x5c)?);
-    is_loaded_veh_model(token).then_some(token)
 }
 
 fn read_matrix(ent: u64) -> Option<[u8; 64]> {
@@ -207,16 +241,7 @@ fn apply_veh_motion(base: u64, player: &Player, comp: u64, ent: u64, m: &[u8; 64
 
 /// Returns `(veh_comp, seat)` if `ped_comp` is currently inside a vehicle.
 pub fn ped_seat_state(ped_comp: u64) -> Option<(u64, i32)> {
-    let ped_h = handle_of(ped_comp);
-    if ped_h == 0 {
-        return None;
-    }
-    let &pv = PED_VEHICLE.get()?;
-    // SAFETY: game thread, validated entry bytes, valid handle.
-    let veh_comp = unsafe { std::mem::transmute::<u64, PedVehicleFn>(pv)(ped_h) };
-    if veh_comp == 0 {
-        return None;
-    }
+    let veh_comp = ped_vehicle(ped_comp).filter(|&vehicle| vehicle != 0)?;
     let veh_h = handle_of(veh_comp);
     let si = VEH_SEAT_INFO.get().map(|&f| unsafe { std::mem::transmute::<u64, VehSeatInfoFn>(f)(veh_h) }).unwrap_or(0);
     let seat = if si != 0 {
@@ -225,6 +250,22 @@ pub fn ped_seat_state(ped_comp: u64) -> Option<(u64, i32)> {
         -1
     };
     Some((veh_comp, seat))
+}
+
+/// Requires a valid native query. A missing vehicle snapshot can also mean a
+/// seat is changing or the vehicle's network representation is unavailable.
+pub fn confirmed_on_foot(ped: u64) -> bool {
+    qword(ped + 0x48).and_then(ped_vehicle) == Some(0)
+}
+
+fn ped_vehicle(ped_comp: u64) -> Option<u64> {
+    let ped_h = handle_of(ped_comp);
+    if ped_h == 0 {
+        return None;
+    }
+    let &pv = PED_VEHICLE.get()?;
+    // SAFETY: game thread, validated entry bytes, valid handle.
+    Some(unsafe { std::mem::transmute::<u64, PedVehicleFn>(pv)(ped_h) })
 }
 
 /// Warps `ped_comp` into `veh_comp`'s `seat` (`0` = driver) via `put_ped_in_vehicle`.
@@ -244,10 +285,20 @@ pub fn unseat_ped(ped_comp: u64) -> bool {
         // SAFETY: game thread, verified handle.
         let si = unsafe { std::mem::transmute::<u64, VehSeatInfoFn>(si_fn)(veh_h) };
         if si != 0 {
-            if seat >= 0 {
-                // SAFETY: game thread seat array clear (`0x3770410` + `0x14955a0`).
-                unsafe {
-                    std::mem::transmute::<u64, ClearSeatActiveFn>(base + 0x3770410)(si + 0x40, 0, seat);
+            if (0..=i32::from(MAX_VEHICLE_SEAT)).contains(&seat) {
+                let seats = si + 0x40;
+                let offset = seat as u64 * 4;
+                // The seat query and the engine's entry routine use +0x44.
+                // +0x84 is a separate slot used when exiting a seat.
+                let occupant = seats + 0x44 + offset;
+                if read::<4>(occupant) == Some(ped_h.to_le_bytes()) {
+                    write_bytes(occupant, &0x1ffff_u32.to_le_bytes());
+                }
+                if read::<4>(seats + 0x84 + offset) == Some(ped_h.to_le_bytes()) {
+                    // SAFETY: game thread, verified seat index, same occupant.
+                    unsafe {
+                        std::mem::transmute::<u64, ClearSeatActiveFn>(base + 0x3770410)(seats, 0, seat);
+                    }
                 }
             }
             // SAFETY: game thread pending seat clear.
@@ -281,7 +332,11 @@ pub fn local_vehicle(base: u64, player: &Player, ped: u64) -> Option<VehicleStat
     }
     let ped_comp = qword(ped + 0x48)?;
     let (veh_comp, seat) = ped_seat_state(ped_comp)?;
-    if seat < 0 || seat > 15 {
+    if st.traffic.values().any(|replica| replica.entity.comp == veh_comp) {
+        // Traffic replicas do not yet participate in player vehicle ownership.
+        return None;
+    }
+    if !(0..=i32::from(MAX_VEHICLE_SEAT)).contains(&seat) {
         return None;
     }
     let entity = VehicleEntity::read(veh_comp)?;
@@ -291,8 +346,13 @@ pub fn local_vehicle(base: u64, player: &Player, ped: u64) -> Option<VehicleStat
     let position = unpack(block);
     let quat = matrix_to_quat(&m);
     let velocity = read_velocity(base, player, entity.ent);
-    let model = model_token(veh_comp).unwrap_or(0);
     let id = st.local_id(entity, Instant::now());
+    let bound = &st.vehicles[&id];
+    let model = if bound.proxy {
+        bound.proxy_asset
+    } else {
+        qword(veh_comp + 0x20).and_then(vehicle_asset_hash).unwrap_or(0)
+    };
 
     Some(VehicleState { id, model, seat: seat as u8, position, quat, velocity })
 }
@@ -306,28 +366,202 @@ pub fn seat_target(ped: u64, v: VehicleState) -> Option<(u64, i32)> {
     (bound.entity.is_live() && local_seat != Some(seat)).then_some(seat)
 }
 
+pub(crate) fn network_vehicle(id: u32) -> Option<u64> {
+    let guard = STATE.try_lock().ok()?;
+    let entity = guard.as_ref()?.vehicles.get(&id)?.entity;
+    entity.is_live().then_some(entity.comp)
+}
+
+fn controller_priority(peer_id: u16, seat: i32) -> (bool, u16) {
+    (seat != 0, peer_id)
+}
+
 fn pick_controlling_peer(a: (u16, VehicleState), b: (u16, VehicleState)) -> (u16, VehicleState) {
-    match (a.1.seat == 0, b.1.seat == 0) {
-        (true, false) => a,
-        (false, true) => b,
-        _ if a.0 <= b.0 => a,
-        _ => b,
-    }
+    if controller_priority(a.0, i32::from(a.1.seat)) <= controller_priority(b.0, i32::from(b.1.seat)) { a } else { b }
 }
 
 fn remote_drives(local_seat: Option<i32>, local_peer: u16, remote: (u16, VehicleState)) -> bool {
-    match local_seat {
-        Some(0) => false,
-        Some(_) => remote.1.seat == 0 || remote.0 < local_peer,
-        None => true,
-    }
+    // A passenger reports the car they are riding in. Feeding that transform
+    // back when the driver gets out makes a parked or coasting car jump.
+    remote.1.seat == 0 && local_seat.is_none_or(|seat| seat != 0 || remote.0 < local_peer)
 }
 
 fn horiz_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
-/// Updates all remote vehicle proxies for the current frame.
+pub(crate) fn sample_traffic(base: u64, player: &Player, ped: u64, here: [f32; 3], radius: f32) -> [Option<TrafficCar>; TRAFFIC_LIMIT] {
+    let mut cars = [None; TRAFFIC_LIMIT];
+    let Ok(guard) = STATE.try_lock() else { return cars };
+    let local_vehicle = qword(ped + 0x48).and_then(ped_vehicle);
+    let mut nearby: Vec<_> = crate::puppet::pool_members(base + player.veh_pool, 2048)
+        .into_iter().filter_map(|comp| {
+            if local_vehicle == Some(comp)
+                || guard.as_ref().is_some_and(|state| state.vehicles.values().any(|bound| bound.entity.comp == comp))
+            {
+                return None;
+            }
+            let entity = VehicleEntity::read(comp)?;
+            let position = crate::player::block(entity.ent)?;
+            let distance = position.into_iter().zip(here).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+            if !distance.is_finite() || distance > radius * radius { return None; }
+            let model = vehicle_asset_hash(qword(comp + 0x20)?)?;
+            automobile_token_for_asset(model)?;
+            let matrix = read_matrix(entity.ent)?;
+            let quat = matrix_to_quat(&matrix);
+            let velocity = read_velocity(base, player, entity.ent);
+            Some((distance, entity, TrafficCar { id: entity.handle, model, position, quat, velocity, occupants: [0; TRAFFIC_SEATS] }))
+        }).collect();
+    nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let seat_query = read(base + SEAT_OCCUPANT) == Some(SEAT_OCCUPANT_ENTRY);
+    for (slot, (_, entity, mut car)) in cars.iter_mut().zip(nearby) {
+        if seat_query {
+            car.occupants = sample_traffic_occupants(base, player, entity);
+        }
+        *slot = Some(car);
+    }
+    cars
+}
+
+fn sample_traffic_occupants(base: u64, player: &Player, entity: VehicleEntity) -> [u64; TRAFFIC_SEATS] {
+    let Some(&info) = VEH_SEAT_INFO.get() else { return [0; TRAFFIC_SEATS] };
+    // SAFETY: the game thread owns this live vehicle and checked the query entry.
+    let info = unsafe { std::mem::transmute::<u64, VehSeatInfoFn>(info)(entity.handle) };
+    if info == 0 { return [0; TRAFFIC_SEATS]; }
+    // SAFETY: sample_traffic verified the engine's seat lookup before calling here.
+    let occupant = unsafe { std::mem::transmute::<u64, SeatOccupantFn>(base + SEAT_OCCUPANT) };
+    std::array::from_fn(|seat| {
+        // SAFETY: the seat block is live and the native bounds checks the seat index.
+        let comp = unsafe { occupant(info + 0x40, seat as u32) };
+        if comp == 0 || qword(comp) != Some(base + player.companion_vtable) { return 0; }
+        qword(comp + 0x38).and_then(crate::experiment::ped_model_token)
+            .and_then(crate::experiment::ped_asset_hash).unwrap_or(0)
+    })
+}
+
+pub(crate) fn clear_traffic(base: u64, player: &Player, ped: u64) {
+    let Ok(mut guard) = STATE.try_lock() else { return };
+    let Some(state) = guard.as_mut().filter(|state| !state.traffic.is_empty()) else { return };
+    let local_ped = qword(ped + 0x48);
+    let occupied = local_ped.and_then(ped_vehicle);
+    for (id, mut replica) in state.traffic.drain() {
+        replica.clear_occupants(base, player);
+        crate::pin::release_vehicle(replica.entity.ent);
+        if replica.entity.is_live() {
+            if occupied == Some(replica.entity.comp) && let Some(local_ped) = local_ped {
+                unseat_ped(local_ped);
+            }
+            let removed = despawn_vehicle(replica.entity.comp);
+            log::line(&format!("traffic: removed shared car {id:#010x} on source change or leave, ok={removed}"));
+        }
+    }
+}
+
+pub(crate) fn sync_traffic(
+    base: u64, player: &Player, set: u64, ped: u64, here: [f32; 3],
+    update: Option<(u32, &[Option<TrafficCar>; TRAFFIC_LIMIT])>, radius: f32,
+) -> Vec<u64> {
+    let Ok(mut guard) = STATE.try_lock() else { return Vec::new() };
+    let state = guard.get_or_insert_with(State::default);
+    let local = qword(ped + 0x48).and_then(ped_vehicle);
+    let visible: Vec<_> = update.iter().flat_map(|(_, cars)| cars.iter().flatten())
+        .filter(|car| horiz_dist(here, car.position) <= radius && (here[2] - car.position[2]).abs() < 20.0)
+        .collect();
+    state.traffic.retain(|id, replica| {
+        if !replica.entity.is_live() {
+            crate::pin::release_vehicle(replica.entity.ent);
+            replica.clear_occupants(base, player);
+            return false;
+        }
+        if local == Some(replica.entity.comp) {
+            crate::pin::release_vehicle(replica.entity.ent);
+            return true;
+        }
+        if visible.iter().any(|car| car.id == *id && car.model == replica.model) { return true; }
+        crate::pin::release_vehicle(replica.entity.ent);
+        replica.clear_occupants(base, player);
+        let removed = despawn_vehicle(replica.entity.comp);
+        log::line(&format!("traffic: removed shared car {id:#010x}, ok={removed}"));
+        false
+    });
+    let Some((seq, _)) = update else { return Vec::new() };
+    let now = Instant::now();
+    let mut needed = Vec::new();
+    for car in visible {
+        if let std::collections::hash_map::Entry::Vacant(entry) = state.traffic.entry(car.id) {
+            let Some(model) = automobile_token_for_asset(car.model) else { continue };
+            if !is_loaded_veh_model(model) {
+                crate::native::request_remote_model(model, car.model);
+                needed.push(car.model);
+                continue;
+            }
+            let Some(comp) = crate::native::while_model_is_available(|| {
+                spawn_vehicle_at(model, car.position, heading_from_quat(car.quat))
+            }) else { continue };
+            let Some(entity) = VehicleEntity::read(comp) else {
+                despawn_vehicle(comp);
+                continue;
+            };
+            log::line(&format!("traffic: spawned shared car {:#010x}, asset {:#018x}", car.id, car.model));
+            entry.insert(TrafficReplica {
+                entity, model: car.model, target: (seq, *car, now),
+                occupants: [None; TRAFFIC_SEATS], next_occupant_attempt: [None; TRAFFIC_SEATS],
+            });
+        }
+        let replica = state.traffic.get_mut(&car.id).unwrap();
+        if local == Some(replica.entity.comp) { continue; }
+        if replica.target.0 != seq { replica.target = (seq, *car, now); }
+        let entity = replica.entity;
+        let (_, snapshot, received) = replica.target;
+        let horizon = now.duration_since(received).as_secs_f32().min(0.35);
+        let goal = std::array::from_fn::<_, 3, _>(|axis| snapshot.position[axis] + snapshot.velocity[axis] * horizon);
+        let from = crate::player::block(entity.ent).unwrap_or(goal);
+        let at = std::array::from_fn(|axis| from[axis] + (goal[axis] - from[axis]) * 0.2);
+        let matrix = quat_to_matrix(snapshot.quat, at);
+        crate::pin::hold_vehicle(entity.ent, &matrix);
+        set_matrix_full(set, entity.ent, &matrix);
+        apply_veh_motion(base, player, entity.comp, entity.ent, &matrix, snapshot.velocity);
+        sync_traffic_occupants(base, player, car, replica, at, now, &mut needed);
+    }
+    needed
+}
+
+fn sync_traffic_occupants(
+    base: u64, player: &Player, car: &TrafficCar, replica: &mut TrafficReplica,
+    at: [f32; 3], now: Instant, needed: &mut Vec<u64>,
+) {
+    for (seat, &model) in car.occupants.iter().enumerate() {
+        let occupant = &mut replica.occupants[seat];
+        let retry = &mut replica.next_occupant_attempt[seat];
+        if let Some(puppet) = *occupant
+            && (puppet.model != Some(model) || handle_of(puppet.companion) != puppet.handle)
+        {
+            release_puppet(base, player, 0, puppet, "shared traffic seat changed");
+            *occupant = None;
+            *retry = None;
+        }
+        if model == 0 { continue; }
+        if occupant.is_none() {
+            needed.push(model);
+            if retry.is_some_and(|next| now < next) { continue; }
+            *retry = Some(now + Duration::from_millis(400));
+            *occupant = spawn_peer_model(model, at, heading_from_quat(car.quat));
+        }
+        let Some(puppet) = *occupant else { continue };
+        let target = (replica.entity.comp, seat as i32);
+        if ped_seat_state(puppet.companion) == Some(target) { continue; }
+        seat_ped(puppet.companion, target.0, seat as u8);
+        if ped_seat_state(puppet.companion) == Some(target) {
+            log::line(&format!("traffic: seated asset {model:#018x} in car {:#010x} seat {seat}", car.id));
+        } else {
+            release_puppet(base, player, 0, puppet, "shared traffic seat unavailable");
+            *occupant = None;
+            *retry = Some(now + Duration::from_secs(2));
+        }
+    }
+}
+
+/// Updates remote vehicles and returns assets that still need a streaming request.
 pub fn sync_remote(
     base: u64,
     player: &Player,
@@ -337,13 +571,13 @@ pub fn sync_remote(
     peers: &[PeerView],
     far: &HashSet<u16>,
     online: bool,
-) {
-    let Ok(mut guard) = STATE.try_lock() else { return };
+) -> Vec<u64> {
+    let Ok(mut guard) = STATE.try_lock() else { return Vec::new() };
     let st = guard.get_or_insert_with(State::default);
     if !online {
         st.clear(ped);
         st.local_owner = 0;
-        return;
+        return Vec::new();
     }
 
     let now = Instant::now();
@@ -369,39 +603,42 @@ pub fn sync_remote(
         };
         bound.update_entity(vid, entity);
         let occupied_here = local_seat.is_some_and(|(comp, _)| comp == entity.comp);
-        if occupied_here || owners.get(&vid).is_some_and(|(_, v)| horiz_dist(here, v.position) <= HIDE_BEYOND) {
-            bound.last_seen = now;
-        } else {
-            bound.release_control(vid);
-            if bound.proxy && now.duration_since(bound.last_seen) >= GRACED_ORPHAN {
-                despawn_vehicle(entity.comp);
-                log::line(&format!("vehicle: despawned remote {vid:#x}"));
-                return false;
-            }
+        let remote_nearby = owners.get(&vid).is_some_and(|(_, v)| horiz_dist(here, v.position) <= HIDE_BEYOND);
+        if bound.update_presence(vid, occupied_here, remote_nearby, now) {
+            despawn_vehicle(entity.comp);
+            log::line(&format!("vehicle: despawned remote {vid:#x}"));
+            return false;
         }
         true
     });
     st.retry.retain(|id, _| owners.contains_key(id));
 
+    let mut needed_assets = Vec::new();
     for (vid, (owner_id, v)) in owners {
         let dist = horiz_dist(here, v.position);
         if !st.vehicles.contains_key(&vid) {
             if dist > SHOW_WITHIN {
                 continue;
             }
-            if st.retry.get(&vid).is_some_and(|t| now < *t) {
-                continue;
+            let requested_model = (v.model != 0).then(|| automobile_token_for_asset(v.model)).flatten();
+            let retry_due = st.retry.get(&vid).is_none_or(|t| now >= *t);
+            if let Some(token) = requested_model {
+                needed_assets.push(v.model);
+                if !is_loaded_veh_model(token) {
+                    // Wait for the real car before allowing a local player to board.
+                    crate::native::request_remote_model(token, v.model);
+                    continue;
+                }
             }
-            let model = if v.model != 0 && is_loaded_veh_model(v.model) {
-                Some(v.model)
-            } else {
-                first_loaded_veh_model()
-            };
+            if !retry_due { continue; }
+            let model = requested_model.or_else(first_loaded_veh_model);
             let Some(model) = model else {
                 st.retry.insert(vid, now + Duration::from_secs(3));
                 continue;
             };
-            let Some(comp) = spawn_vehicle_at(model, v.position, heading_from_quat(v.quat)) else {
+            let Some(comp) = crate::native::while_model_is_available(|| {
+                spawn_vehicle_at(model, v.position, heading_from_quat(v.quat))
+            }) else {
                 log::line(&format!("vehicle: failed spawning remote {vid:#x} (model {model:#x})"));
                 st.retry.insert(vid, now + Duration::from_secs(3));
                 continue;
@@ -410,8 +647,13 @@ pub fn sync_remote(
                 despawn_vehicle(comp);
                 continue;
             };
-            st.vehicles.insert(vid, VehicleBinding::new(entity, true, now));
+            let mut bound = VehicleBinding::new(entity, true, now);
+            bound.proxy_asset = v.model;
+            st.vehicles.insert(vid, bound);
             st.retry.remove(&vid);
+            if requested_model.is_some() {
+                needed_assets.pop();
+            }
             log::line(&format!("vehicle: spawned {vid:#x} model {model:#x} for player {owner_id} -> comp {comp:#x} ent {:#x}", entity.ent));
         }
 
@@ -431,6 +673,7 @@ pub fn sync_remote(
         set_matrix_full(set_matrix, entity.ent, &m);
         apply_veh_motion(base, player, entity.comp, entity.ent, &m, v.velocity);
     }
+    needed_assets
 }
 
 #[cfg(test)]
@@ -465,8 +708,29 @@ mod tests {
         assert!(!remote_drives(Some(0), 2, driver));
         assert!(!remote_drives(Some(0), 4, passenger));
         assert!(!remote_drives(Some(1), 2, passenger));
-        assert!(remote_drives(Some(1), 4, passenger));
+        assert!(!remote_drives(Some(1), 4, passenger));
+        assert!(!remote_drives(None, 2, passenger));
         assert!(remote_drives(None, 2, driver));
+        // Both clients converge on the same driver when their seat changes cross in flight.
+        assert!(remote_drives(Some(0), 4, driver));
+        assert!(!remote_drives(Some(0), 3, (4, dummy_veh(0))));
+    }
+
+    #[test]
+    fn a_local_passenger_keeps_the_vehicle_when_the_remote_driver_disappears() {
+        let start = Instant::now();
+        let entity = VehicleEntity { comp: 101, ent: 102, handle: 103 };
+        let mut proxy = VehicleBinding::new(entity, true, start);
+        proxy.controller = Some(3);
+        assert!(!proxy.update_presence(42, true, true, start));
+        assert_eq!(proxy.controller, Some(3));
+
+        let now = start + GRACED_ORPHAN;
+        assert!(!proxy.update_presence(42, true, false, now));
+        assert_eq!(proxy.controller, None);
+        assert_eq!(proxy.last_seen, now);
+        assert!(!proxy.update_presence(42, false, false, now));
+        assert!(proxy.update_presence(42, false, false, now + GRACED_ORPHAN));
     }
 
     #[test]

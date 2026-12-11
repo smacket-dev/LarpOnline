@@ -17,6 +17,8 @@ use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind, 
 use object::read::pe::PeFile64;
 use object::{Object, ObjectSection, SectionKind};
 
+mod native_stubs;
+
 struct Section {
     name: String,
     va: u64,
@@ -46,6 +48,13 @@ fn main() {
         });
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(2).is_some_and(|arg| arg == "--native-stubs") {
+        if let Err(error) = native_stubs::run(&pe, &sections, &args[3..]) {
+            eprintln!("native stubs: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // `larp-online-scan EXE --bytes HEX`: find byte pattern across all sections, print RVAs.
     if args.get(2).map(String::as_str) == Some("--bytes") {
         let hex = args[3].trim_start_matches("0x").replace(' ', "");

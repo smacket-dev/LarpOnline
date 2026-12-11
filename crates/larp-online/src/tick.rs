@@ -37,6 +37,10 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 /// The title's base and how to find the player, for [`hooked`].
 static PLAYER: OnceLock<(u64, Player)> = OnceLock::new();
 
+pub(crate) fn active_player() -> Option<&'static (u64, Player)> {
+    PLAYER.get()
+}
+
 /// Runs on the game thread, once per in-world update.
 unsafe extern "system" fn hooked(state: *mut c_void) -> u64 {
     TICKS.fetch_add(1, Ordering::Relaxed);
@@ -49,15 +53,21 @@ unsafe extern "system" fn hooked(state: *mut c_void) -> u64 {
             crate::online::remember_story_position(position);
         }
         let heading = crate::player::heading(ped).unwrap_or(0.0);
-        let model = crate::experiment::ped_model_token(ped);
+        let model = crate::experiment::ped_model_token(ped).and_then(crate::experiment::ped_asset_hash);
         let peers = crate::online::peer_positions().unwrap_or_default();
         let (weapon, health, combat_flags) = crate::combat::on_tick(ped, position, heading, &peers, online);
         crate::world::on_tick(online);
+        crate::native::tick_server_doors();
+        crate::arena::on_tick(*base, player, ped, position, online && crate::online::my_id() != 0);
         crate::secrets::on_tick(position, online);
         crate::experiment::on_tick(ped);
         crate::puppet::on_tick(*base, player, ped, position);
-        if !crate::online::restore_story_position(ped) {
-            crate::online::publish(position, heading, model, weapon, health, combat_flags, veh);
+        if !crate::online::restore_story_position(ped, position) && !crate::online::resume_profile(ped, position) {
+            crate::online::publish(larp_online_net::proto::LocalState {
+                position, heading, model, weapon, health, combat_flags, vehicle: veh,
+                save_checkpoint: online && veh.is_none() && crate::vehicle::confirmed_on_foot(ped),
+                ambient: online.then(crate::puppet::local_ambient).flatten(),
+            });
         }
     }
     let original: Update = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
