@@ -887,9 +887,14 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
     let path = dir.join(FILE);
     loop {
         std::thread::sleep(Duration::from_millis(250));
+        crate::script_trace::poll();
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let _ = std::fs::remove_file(&path);
         let line = text.trim();
+        if let Some(filter) = line.strip_prefix("script-trace ").or_else(|| (line == "script-trace").then_some("")) {
+            crate::script_trace::start(filter);
+            continue;
+        }
         if let Some(message) = line.strip_prefix("chat ") {
             crate::online::send_chat(message);
             continue;

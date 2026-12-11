@@ -157,6 +157,9 @@ fn identify(base: usize, name: &str) {
                 crate::watch::set_title(title);
                 crate::experiment::init(title, &player);
                 crate::native::init(title);
+                if let Ok(filter) = std::env::var("LARP_ONLINE_TRACE_SCRIPT") {
+                    crate::script_trace::start(&filter);
+                }
                 crate::world::init(title, &player);
                 crate::combat::init(title, &player);
                 crate::save::install(title, &player);

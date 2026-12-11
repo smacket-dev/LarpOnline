@@ -487,24 +487,52 @@ pub fn probe_script_context(ped: u64) {
         return;
     };
     let active = active_script_holder(tls_offset).and_then(|holder| qword(holder + 8)).unwrap_or(0);
-    let table = base + THREAD_TABLE;
-    let layout = || Some((u32::from_le_bytes(read::<4>(table)?), qword(table + 8)?));
-    let Some((capacity, entries)) = layout().filter(|&(capacity, entries)| {
-        capacity.is_power_of_two() && capacity <= 16_384 && entries != 0
-    }) else {
-        log::line("script context: thread table unavailable");
+    let Some(snapshot) = script_threads() else {
+        log::line("script context: thread table unavailable or changed during sampling");
         return;
     };
-    let mut live = 0;
-    let mut live_with_streamer = 0;
-    let mut killed = 0;
+    let live = snapshot.threads.iter().filter(|thread| thread.state != 7).count();
+    let live_with_streamer = snapshot.threads.iter().filter(|thread| thread.state != 7 && thread.has_streamer).count();
+    let killed = snapshot.threads.len() - live;
+    let current = snapshot.threads.iter().find(|thread| thread.address == active);
+    let active = match (active, current) {
+        (_, Some(thread)) => format!("id {}, script {:#010x}, state {}", thread.id, thread.hash, thread.state),
+        (0, None) => "none".into(),
+        _ => "absent from the table".into(),
+    };
+    let model = crate::experiment::ped_model_token(ped).map_or_else(|| "unknown".into(), |model| format!("{model:#010x}"));
+    log::line(&format!("script context: TLS slot {}, active {active}; table {live} live ({live_with_streamer} with streaming engine), {killed} killed, {} unmatched, {} slots; local model {model}", tls_offset / 8, snapshot.unmatched, snapshot.capacity));
+}
+
+pub(crate) struct ScriptThread {
+    address: u64,
+    pub(crate) id: u32,
+    pub(crate) hash: u32,
+    pub(crate) state: u8,
+    has_streamer: bool,
+}
+
+pub(crate) struct ScriptThreadSnapshot {
+    capacity: u32,
+    pub(crate) unmatched: usize,
+    pub(crate) threads: Vec<ScriptThread>,
+}
+
+/// Reads thread identities from a stable registry without binding to any script.
+pub(crate) fn script_threads() -> Option<ScriptThreadSnapshot> {
+    let &base = TITLE.get().filter(|&&base| {
+        read(base + THREAD_LOOKUP) == Some(THREAD_LOOKUP_BYTES)
+    })?;
+    let table = base + THREAD_TABLE;
+    let layout = || Some((u32::from_le_bytes(read::<4>(table)?), qword(table + 8)?));
+    let (capacity, entries) = layout().filter(|&(capacity, entries)| {
+        capacity.is_power_of_two() && capacity <= 16_384 && entries != 0
+    })?;
+    let mut threads = Vec::new();
     let mut unmatched = 0;
-    let mut current = None;
     for index in 0..u64::from(capacity) {
-        let Some(slot) = read::<16>(entries + index * 16) else {
-            log::line("script context: thread table could not be read");
-            return;
-        };
+        let address = entries + index * 16;
+        let slot = read::<16>(address)?;
         let id = u32::from_le_bytes(slot[..4].try_into().unwrap());
         if id == 0 { continue; }
         let thread = u64::from_le_bytes(slot[8..].try_into().unwrap());
@@ -512,29 +540,21 @@ pub fn probe_script_context(ped: u64) {
             unmatched += 1;
             continue;
         }
-        let (Some([state]), Some(streamer)) = (read::<1>(thread + 0x344), qword(thread + 0x378)) else {
+        let (Some([state]), Some(streamer), Some(hash)) = (
+            read::<1>(thread + 0x344), qword(thread + 0x378), read::<4>(thread + 0x2b8),
+        ) else {
             unmatched += 1;
             continue;
         };
-        if state == 7 { killed += 1; } else {
-            live += 1;
-            live_with_streamer += u32::from(streamer != 0);
+        if read::<16>(address) != Some(slot) || read::<4>(thread + 0x348) != Some(id.to_le_bytes()) {
+            unmatched += 1;
+            continue;
         }
-        if thread == active {
-            current = read::<4>(thread + 0x2b8).map(|hash| (id, u32::from_le_bytes(hash), state));
-        }
+        threads.push(ScriptThread {
+            address: thread, id, hash: u32::from_le_bytes(hash), state, has_streamer: streamer != 0,
+        });
     }
-    if layout() != Some((capacity, entries)) {
-        log::line("script context: thread table changed during sampling");
-        return;
-    }
-    let active = match (active, current) {
-        (_, Some((id, hash, state))) => format!("id {id}, script {hash:#010x}, state {state}"),
-        (0, None) => "none".into(),
-        _ => "absent from the table".into(),
-    };
-    let model = crate::experiment::ped_model_token(ped).map_or_else(|| "unknown".into(), |model| format!("{model:#010x}"));
-    log::line(&format!("script context: TLS slot {}, active {active}; table {live} live ({live_with_streamer} with streaming engine), {killed} killed, {unmatched} unmatched, {capacity} slots; local model {model}", tls_offset / 8));
+    (layout() == Some((capacity, entries))).then_some(ScriptThreadSnapshot { capacity, unmatched, threads })
 }
 
 fn verified_timer(base: u64) -> bool {

@@ -24,6 +24,7 @@ pub mod experiment;
 pub mod log;
 mod native;
 mod transition;
+mod script_trace;
 mod arena;
 pub mod overlay;
 mod menu_pad;
