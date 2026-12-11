@@ -11,7 +11,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 
 use crate::browser::InviteCode;
-use crate::proto::{AmbientFrame, Control, Datagram, LocalState, PROTOCOL, State, WorldState, read_control, valid_chat, valid_hit, valid_secret, valid_world, write_control};
+use crate::proto::{AmbientFrame, Control, Datagram, LocalState, MissionPhase, PROTOCOL, State, WorldState, read_control, valid_chat, valid_hit, valid_secret, valid_world, write_control};
 use crate::tls;
 
 pub const SEND_INTERVAL: Duration = Duration::from_millis(50);
@@ -60,6 +60,7 @@ pub enum Event {
     AmbientSource(u16),
     Ambient { source: u16, frame: AmbientFrame },
     Arena(crate::arena::Arena),
+    Mission { host: u16, phase: Option<MissionPhase> },
     Hit { attacker: u16, target: u16, weapon: u32, amount: f32 },
     SecretFound { id: u16, zone: u32 },
     Peer { id: u16, state: State },
@@ -207,6 +208,7 @@ async fn run(
                 Ok(Control::Door { hash, open }) => events(Event::Door { hash, open }),
                 Ok(Control::AmbientSource { id }) => events(Event::AmbientSource(id)),
                 Ok(Control::Arena(arena)) => events(Event::Arena(arena)),
+                Ok(Control::Mission { host, phase }) => events(Event::Mission { host, phase }),
                 Ok(Control::Hit { attacker, target, weapon, amount }) => {
                     events(Event::Hit { attacker, target, weapon, amount });
                 }
@@ -307,6 +309,13 @@ impl Client {
             return Err("clock hour must be 0..23 and minute 0..59");
         }
         self.queue_control(Control::SetWorld(world))
+    }
+
+    pub fn send_mission(&self, phase: Option<MissionPhase>) -> Result<(), &'static str> {
+        if phase.is_some_and(|phase| !phase.is_valid()) {
+            return Err("invalid native mission phase");
+        }
+        self.queue_control(Control::SetMission(phase))
     }
 
     /// Reports a weapon hit on remote peer `target`.

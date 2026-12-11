@@ -17,6 +17,68 @@ fn events() -> (Arc<Mutex<Vec<Event>>>, impl Fn(Event) + Send + Sync + Clone) {
 }
 
 #[tokio::test]
+async fn private_mission_follows_host_and_clears_on_handoff() {
+    use larp_online_net::proto::{MissionPhase, PROLOGUE_PROGRAM};
+
+    let identity = tls::Identity::generate();
+    let opts = server::ServerOptions::default();
+    let (endpoint, status) = server::bind_server_with_status(
+        "127.0.0.1:0".parse().unwrap(), identity.server_config(), opts.initial_status(),
+    ).unwrap();
+    let handle = server::new_handle(opts, status, None);
+    tokio::spawn(server::serve_hub(endpoint.clone(), handle, |_| {}));
+
+    let spawn = |name: &str| {
+        let (log, listener) = events();
+        let config = Config {
+            server: endpoint.local_addr().unwrap().to_string(),
+            fingerprint: Some(identity.fingerprint()), name: name.into(), ..Default::default()
+        };
+        let client = client::spawn(config, Box::new(|| None), Box::new(listener)).unwrap();
+        (client, log)
+    };
+    async fn wait(log: &Mutex<Vec<Event>>, check: impl Fn(&Event) -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !log.lock().unwrap().iter().any(&check) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("expected private mission event");
+    }
+    let (host, host_log) = spawn("Host");
+    wait(&host_log, |e| *e == Event::Mission { host: 1, phase: None }).await;
+
+    let opening = MissionPhase { program: PROLOGUE_PROGRAM, instance: 44, phase: 0x2ed3_a984 };
+    let next = MissionPhase { phase: 0x88de_9033, ..opening };
+    host.send_mission(Some(opening)).unwrap();
+    wait(&host_log, |e| *e == Event::Mission { host: 1, phase: Some(opening) }).await;
+
+    let (guest, guest_log) = spawn("Guest");
+    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: Some(opening) }).await;
+    guest.send_mission(Some(next)).unwrap();
+    guest.send_chat("guest update processed").unwrap();
+    wait(&host_log, |e| matches!(e, Event::Chat { text, .. } if text == "guest update processed")).await;
+    assert!(!guest_log.lock().unwrap().contains(&Event::Mission { host: 1, phase: Some(next) }));
+
+    host.send_mission(Some(next)).unwrap();
+    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: Some(next) }).await;
+    host.send_mission(None).unwrap();
+    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: None }).await;
+    let retry = MissionPhase { instance: 45, ..opening };
+    host.send_mission(Some(retry)).unwrap();
+    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: Some(retry) }).await;
+
+    tokio::task::spawn_blocking(move || host.stop()).await.unwrap();
+    wait(&guest_log, |e| *e == Event::Mission { host: 2, phase: None }).await;
+    let (late, late_log) = spawn("Late guest");
+    wait(&late_log, |e| *e == Event::Mission { host: 2, phase: None }).await;
+    guest.send_mission(Some(opening)).unwrap();
+    wait(&late_log, |e| *e == Event::Mission { host: 2, phase: Some(opening) }).await;
+
+    tokio::task::spawn_blocking(move || { guest.stop(); late.stop(); }).await.unwrap();
+    endpoint.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
 async fn configured_arena_requires_both_players_inside_for_pvp() {
     let identity = tls::Identity::generate();
     let arenas = larp_online_net::arena::parse("Pier | -5 -2 -3 5 12 3").unwrap();

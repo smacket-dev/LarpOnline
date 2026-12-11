@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use larp_online_net::client::{self, Client, Event};
-use larp_online_net::proto::{LocalState, State, VehicleState, WorldState};
+use larp_online_net::proto::{LocalState, MissionPhase, PROLOGUE_PROGRAM, State, VehicleState, WorldState};
 
 use crate::config::Settings;
 use crate::log;
@@ -22,6 +22,17 @@ use crate::log;
 static LOCAL: Mutex<Option<(LocalState, Instant)>> = Mutex::new(None);
 static PROFILE: Mutex<ProfileState> = Mutex::new(ProfileState::Disabled);
 const PLAYER_STATE_LIFETIME: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct MissionSync {
+    host: u16,
+    sent_phase: Option<MissionPhase>,
+    missing_once: bool,
+}
+
+static MISSION: Mutex<MissionSync> = Mutex::new(MissionSync {
+    host: 0, sent_phase: None, missing_once: false,
+});
 
 /// Called from the game thread each frame with the player's state.
 pub fn publish(state: LocalState) {
@@ -145,6 +156,18 @@ fn on_event(e: Event, has_profile_key: bool) {
         Event::AmbientSource(id) => crate::puppet::ambient_source(id),
         Event::Ambient { source, frame } => crate::puppet::receive_ambient(source, frame),
         Event::Arena(arena) => crate::arena::receive(arena),
+        Event::Mission { host, phase } => {
+            let mut mission = MISSION.lock().unwrap_or_else(|e| e.into_inner());
+            if mission.host != host {
+                *mission = MissionSync { host, ..MissionSync::default() };
+            }
+            if let Some(phase) = phase {
+                log::line(&format!("mission: host={host} program={:#010x} instance={} phase={:#010x}",
+                    phase.program, phase.instance, phase.phase));
+            } else {
+                log::line(&format!("mission: host={host} has no active native mission"));
+            }
+        }
         Event::Hit { attacker, target, weapon, amount } => {
             crate::combat::on_hit_received(attacker, target, weapon, amount);
         }
@@ -163,6 +186,7 @@ fn on_event(e: Event, has_profile_key: bool) {
         Event::Disconnected(why) => {
             *PROFILE.lock().unwrap_or_else(|e| e.into_inner()) = ProfileState::Disabled;
             MY_ID.store(0, Ordering::Release);
+            *MISSION.lock().unwrap_or_else(|e| e.into_inner()) = MissionSync::default();
             crate::native::retain_remote_model(|_| false);
             crate::native::clear_server_doors();
             crate::puppet::ambient_source(0);
@@ -627,6 +651,34 @@ pub fn send_world(world: WorldState) {
     let result = client.as_ref().ok_or("switch to online first").and_then(|client| client.send_world(world));
     if let Err(reason) = result {
         log::line(&format!("world: {reason}"));
+    }
+}
+
+/// Queues verified local phases on the private session's reliable control stream.
+pub(crate) fn poll_mission() {
+    let id = my_id();
+    if id == 0 { return; }
+    let Ok(client) = CLIENT.try_lock() else { return };
+    let Some(client) = client.as_ref() else { return };
+    let mut mission = MISSION.lock().unwrap_or_else(|e| e.into_inner());
+    if mission.host != id { return; }
+
+    let Some(snapshot) = crate::native::script_threads() else { return };
+    if snapshot.unmatched != 0 { return; }
+    let mut threads = snapshot.threads.iter().filter(|thread| thread.hash == PROLOGUE_PROGRAM && thread.state != 7);
+    let phase = if let Some(thread) = threads.next() {
+        mission.missing_once = false;
+        if threads.next().is_some() { return; }
+        let Some(phase) = thread.prologue_phase else { return };
+        Some(MissionPhase { program: thread.hash, instance: thread.id, phase })
+    } else {
+        if mission.sent_phase.is_some() && !std::mem::replace(&mut mission.missing_once, true) {
+            return;
+        }
+        None
+    };
+    if phase != mission.sent_phase && client.send_mission(phase).is_ok() {
+        mission.sent_phase = phase;
     }
 }
 

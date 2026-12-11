@@ -888,6 +888,7 @@ pub fn watch(dir: std::path::PathBuf, base: u64) {
     loop {
         std::thread::sleep(Duration::from_millis(250));
         crate::script_trace::poll();
+        crate::online::poll_mission();
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let _ = std::fs::remove_file(&path);
         let line = text.trim();

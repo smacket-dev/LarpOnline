@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::browser::{STATUS_REQUEST, ServerStatus, encode_status_packet, is_raw_ip_address};
 use crate::combat::{SHOT_INTERVAL, aimed_target, base_damage_for_weapon};
-use crate::proto::{Control, Datagram, MAX_MANAGED_DOORS, MAX_NAME, MAX_SECRET_ZONES, PROTOCOL, State, WorldState, read_control, write_control};
+use crate::proto::{Control, Datagram, MAX_MANAGED_DOORS, MAX_NAME, MAX_SECRET_ZONES, MissionPhase, PROTOCOL, State, WorldState, read_control, write_control};
 use crate::rate_limit::IpRateLimiter;
 use crate::profile;
 use crate::race::{Course, Notice, Race};
@@ -172,6 +172,8 @@ struct Hub {
     next_id: u16,
     peers: HashMap<u16, Peer>,
     world: Option<WorldState>,
+    mission_host: Option<u16>,
+    mission_phase: Option<MissionPhase>,
     doors: BTreeMap<u64, bool>,
     opts: ServerOptions,
     status: Arc<Mutex<ServerStatus>>,
@@ -193,6 +195,8 @@ impl Hub {
             next_id: 0,
             peers: HashMap::new(),
             world: None,
+            mission_host: None,
+            mission_phase: None,
             doors: BTreeMap::new(),
             opts,
             status,
@@ -230,6 +234,14 @@ impl Hub {
             peer.send_control(Control::AmbientSource { id: self.ambient_source });
         }
         true
+    }
+
+    fn broadcast_mission(&self) {
+        if let Some(host) = self.mission_host {
+            for peer in self.peers.values() {
+                peer.send_control(Control::Mission { host, phase: self.mission_phase });
+            }
+        }
     }
 
     fn sync_status(&self) {
@@ -801,6 +813,16 @@ async fn player(
                     }
                     tokio::time::sleep(CHAT_INTERVAL).await;
                 }
+                Ok(Control::SetMission(phase)) => {
+                    {
+                        let mut hub = hub.lock().unwrap();
+                        if hub.mission_host == Some(id) && hub.mission_phase != phase {
+                            hub.mission_phase = phase;
+                            hub.broadcast_mission();
+                        }
+                    }
+                    tokio::time::sleep(CHAT_INTERVAL).await;
+                }
                 Ok(Control::SendHit { target, weapon, .. }) => {
                     let mut hub = hub.lock().unwrap();
                     if let Some(frame) = hub.validate_hit(id, target, weapon, Instant::now()) {
@@ -852,6 +874,11 @@ async fn player(
         for p in hub.peers.values() {
             p.send_control(Control::Left { id });
         }
+        if hub.mission_host == Some(id) {
+            hub.mission_host = hub.peers.keys().copied().min();
+            hub.mission_phase = None;
+            hub.broadcast_mission();
+        }
         hub.assign_ambient_source();
         hub.sync_status();
     }
@@ -897,6 +924,10 @@ fn insert_peer(
         name: name.clone(), from, conn, control, latest_state: None, last_hit: None,
         profile_id, discovered_zones: HashSet::new(),
     });
+    if !hub.opts.public {
+        let host = *hub.mission_host.get_or_insert(id);
+        hub.peers[&id].send_control(Control::Mission { host, phase: hub.mission_phase });
+    }
     if !hub.assign_ambient_source() && hub.ambient_source != 0 {
         hub.peers[&id].send_control(Control::AmbientSource { id: hub.ambient_source });
     }

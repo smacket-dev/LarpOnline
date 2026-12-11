@@ -107,9 +107,15 @@ pub async fn query(
     endpoint.close(0u32.into(), b"directory check finished");
     let _ = tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
 
-    match response.map_err(|_| "directory query timed out")?.map_err(|error| error.to_string())? {
-        Control::DirectoryStatus { protocol, .. } if protocol != PROTOCOL => {
-            Err(format!("protocol {protocol} differs from directory protocol {PROTOCOL}"))
+    let response = response.map_err(|_| "directory query timed out")?.map_err(|error| error.to_string())?;
+    validate_status(response, expected_capacity)
+}
+
+fn validate_status(response: Control, expected_capacity: usize) -> Result<(), String> {
+    // Playtest 4 still uses protocol 16 and the same pinned directory query.
+    match response {
+        Control::DirectoryStatus { protocol, .. } if !matches!(protocol, 16 | PROTOCOL) => {
+            Err(format!("protocol {protocol} is unsupported by the directory"))
         }
         Control::DirectoryStatus { players, max_players, .. } => {
             let max_players = usize::from(max_players);
@@ -173,6 +179,15 @@ fn format_feed(entries: Vec<&BrowserEntry>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_keeps_currently_released_playtest_servers_listed() {
+        let status = |protocol| Control::DirectoryStatus { protocol, players: 1, max_players: 4 };
+        assert!(validate_status(status(16), 4).is_ok());
+        assert!(validate_status(status(PROTOCOL), 4).is_ok());
+        assert!(validate_status(status(15), 4).is_err());
+        assert!(validate_status(status(16), 8).is_err());
+    }
 
     #[test]
     fn registry_only_accepts_approved_endpoints_and_formats_a_normal_browser_feed() {

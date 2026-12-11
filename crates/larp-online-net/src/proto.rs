@@ -11,7 +11,7 @@
 //!
 //! Little-endian throughout; strings are a `u8` length and UTF-8.
 
-pub const PROTOCOL: u16 = 16;
+pub const PROTOCOL: u16 = 17;
 pub const AMBIENT_LIMIT: usize = 8;
 pub const TRAFFIC_LIMIT: usize = 6;
 pub const TRAFFIC_SEATS: usize = 8;
@@ -84,6 +84,22 @@ pub struct WorldState {
 
 pub fn valid_world(w: WorldState) -> bool {
     w.hour < 24 && w.minute < 60
+}
+
+pub const PROLOGUE_PROGRAM: u32 = 0xb5dd_d565;
+
+/// Current phase of a native mission instance in the host's game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissionPhase {
+    pub program: u32,
+    pub instance: u32,
+    pub phase: u32,
+}
+
+impl MissionPhase {
+    pub fn is_valid(self) -> bool {
+        self.program == PROLOGUE_PROGRAM && self.instance != 0 && self.phase != 0
+    }
 }
 
 /// A player's vehicle snapshot while riding or driving.
@@ -160,6 +176,8 @@ pub enum Control {
     Door { hash: u64, open: bool },
     AmbientSource { id: u16 },
     Arena(crate::arena::Arena),
+    SetMission(Option<MissionPhase>),
+    Mission { host: u16, phase: Option<MissionPhase> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -210,6 +228,16 @@ impl Reader<'_> {
     fn world(&mut self) -> Result<WorldState, Malformed> {
         let w = WorldState { hour: self.u8()?, minute: self.u8()?, weather: self.u32()? };
         valid_world(w).then_some(w).ok_or(Malformed)
+    }
+    fn mission(&mut self) -> Result<Option<MissionPhase>, Malformed> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let state = MissionPhase { program: self.u32()?, instance: self.u32()?, phase: self.u32()? };
+                state.is_valid().then_some(Some(state)).ok_or(Malformed)
+            }
+            _ => Err(Malformed),
+        }
     }
     fn state(&mut self) -> Result<State, Malformed> {
         let seq = self.u32()?;
@@ -295,6 +323,15 @@ fn put_world(out: &mut Vec<u8>, w: WorldState) {
     out.push(w.hour);
     out.push(w.minute);
     out.extend_from_slice(&w.weather.to_le_bytes());
+}
+
+fn put_mission(out: &mut Vec<u8>, state: Option<MissionPhase>) {
+    out.push(u8::from(state.is_some()));
+    if let Some(state) = state {
+        for value in [state.program, state.instance, state.phase] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
 }
 
 impl Control {
@@ -401,6 +438,15 @@ impl Control {
                     out.extend_from_slice(&value.to_le_bytes());
                 }
             }
+            Control::SetMission(phase) => {
+                out.push(21);
+                put_mission(&mut out, *phase);
+            }
+            Control::Mission { host, phase } => {
+                out.push(22);
+                out.extend_from_slice(&host.to_le_bytes());
+                put_mission(&mut out, *phase);
+            }
         }
         out
     }
@@ -473,6 +519,12 @@ impl Control {
                 };
                 if !arena.is_valid() { return Err(Malformed); }
                 Control::Arena(arena)
+            }
+            21 => Control::SetMission(r.mission()?),
+            22 => {
+                let host = r.u16()?;
+                if host == 0 { return Err(Malformed); }
+                Control::Mission { host, phase: r.mission()? }
             }
             _ => return Err(Malformed),
         };

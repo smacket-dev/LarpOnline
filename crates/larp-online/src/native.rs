@@ -75,7 +75,6 @@ const MISSION_FLAG_GETTER_BYTES: [u8; 7] = [0x8a, 0x05, 0x62, 0x7d, 0xa4, 0x05, 
 const SCRIPT_UPDATE: u64 = 0x029d_1780;
 const SCRIPT_UPDATE_SLOT: u64 = 0x0630_82a8;
 const ACTIVE_SCRIPT_VTABLE: u64 = SCRIPT_UPDATE_SLOT - 0x18;
-const PROLOGUE_HASH: u32 = 0xb5dd_d565;
 const SCRIPT_PHASE: u64 = 0x424;
 const SCRIPT_PHASE_INIT: u64 = 0x029d_5f6a;
 const SCRIPT_PHASE_INIT_BYTES: [u8; 11] = [0xc7, 0x81, 0x24, 0x04, 0, 0, 0, 0, 0, 0, 0xc3];
@@ -573,7 +572,7 @@ pub(crate) fn script_threads() -> Option<ScriptThreadSnapshot> {
             continue;
         };
         let hash = u32::from_le_bytes(hash);
-        let prologue_phase = if hash == PROLOGUE_HASH && state != 7
+        let prologue_phase = if hash == larp_online_net::proto::PROLOGUE_PROGRAM && state != 7
             && qword(thread) == Some(base + ACTIVE_SCRIPT_VTABLE)
             && read(base + SCRIPT_PHASE_INIT) == Some(SCRIPT_PHASE_INIT_BYTES)
         {
