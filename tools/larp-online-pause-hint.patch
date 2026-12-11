@@ -1,0 +1,239 @@
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -71,6 +71,7 @@
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:LarpSetOverlayInputCapture");
++        println!("cargo:rustc-link-arg-bins=/EXPORT:LarpRegisterOnlinePauseHintV1");
+         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
+         // not while Windows starts the process: mods that read the host's
+         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
+--- a/apps/larp/src/mods.rs
++++ b/apps/larp/src/mods.rs
+@@ -790,3 +790,10 @@
+ pub extern "system" fn LarpSetOverlayInputCapture(capture: i32) {
+     larp_hle::modules::gameinput::set_overlay_input_capture(capture != 0);
+ }
++
++/// Registers the Larp Online pause hint handler for the life of this process.
++#[cfg(windows)]
++#[unsafe(no_mangle)]
++pub extern "system" fn LarpRegisterOnlinePauseHintV1(handler: extern "system" fn(i32) -> i32) {
++    larp_hle::pausebutton::register_online(handler);
++}
+--- a/crates/larp-gpu/src/overlay/painted/button.rs
++++ b/crates/larp-gpu/src/overlay/painted/button.rs
+@@ -37,6 +37,8 @@
+     Xbox,
+     /// The triangle, on a PlayStation pad.
+     PlayStation,
++    /// Right stick click.
++    RightStick,
+     /// A key, on the keyboard.
+     Key(char),
+ }
+@@ -454,6 +456,15 @@
+                 pic.text(gx, gy, DARK, (glyph.0, glyph.1, &glyph.2));
+             }
+         },
++        Hint::RightStick => {
++            pic.shape(bounds, DARK, |x, y| (x - c.0).hypot(y - c.1) - ring);
++            pic.shape(bounds, LIGHT, |x, y| (x - c.0).hypot(y - c.1) - r);
++            let size = r * 1.05;
++            let glyph = mask(Face::Menu, size, 700, "R3")?;
++            let gx = c.0 - glyph.0 as f32 / 2.0;
++            let gy = c.1 - (LETTER_CAP_TOP_EM + LETTER_CAP_HEIGHT_EM / 2.0) * size;
++            pic.text(gx, gy, DARK, (glyph.0, glyph.1, &glyph.2));
++        }
+         // The title's disc and ring with a triangle outline in place of
+         // its letter, as larp's PlayStation prompts draw the triangle.
+         Hint::PlayStation => {
+@@ -501,9 +512,29 @@
+ }
+
+ /// The painter of the hint with `hint`, which also says where it goes.
+-pub(crate) fn painter(hint: Hint, art: Option<Art>) -> super::super::Painter {
++pub(crate) fn painter(hint: Hint, art: Option<Art>, online: Option<Hint>) -> super::super::Painter {
+     Arc::new(move |width, height| {
+-        let (at, picture) = paint(width, height, hint, art)?;
++        let (mut at, mut picture) = paint(width, height, hint, art)?;
++        if let Some(online) = online {
++            let u = height as f32 / REFERENCE;
++            let disc_x = at.0 as f32 - (GAP_AFTER_BUTTON + DISC_RADIUS) * u;
++            if let Some((online_at, (online_w, online_h, online_pixels))) =
++                paint_at(width, u, "LARP ONLINE", disc_x, online, art)
++            {
++                let settings_x = (at.0 - online_at.0) as usize;
++                let row_w = settings_x + picture.0 as usize;
++                let mut combined = vec![[0; 4]; row_w * picture.1 as usize];
++                debug_assert_eq!(online_h, picture.1);
++                for (y, row) in combined.chunks_exact_mut(row_w).enumerate() {
++                    let start = y * online_w as usize;
++                    row[..online_w as usize].copy_from_slice(&online_pixels[start..start + online_w as usize]);
++                    let start = y * picture.0 as usize;
++                    row[settings_x..].copy_from_slice(&picture.2[start..start + picture.0 as usize]);
++                }
++                picture = (row_w as u32, picture.1, combined);
++                at = online_at;
++            }
++        }
+         super::super::set_button_at(at);
+         Some(picture)
+     })
+@@ -945,6 +976,21 @@
+         assert!(px.iter().any(|p| p[3] == 255));
+     }
+
++    #[test]
++    fn the_online_hint_extends_the_bar_to_the_left_of_settings() {
++        let settings = super::painter(Hint::Xbox, None, None)(1920, 1080).unwrap();
++        let (_, (w, _, _)) = paint(1920, 1080, Hint::Xbox, None).unwrap();
++        let online = super::painter(Hint::Xbox, None, Some(Hint::RightStick))(1920, 1080).unwrap();
++        assert_eq!(settings.0, w);
++        assert!(online.0 > settings.0);
++        assert_eq!(online.1, settings.1);
++        for (settings_row, online_row) in settings.2.chunks_exact(settings.0 as usize)
++            .zip(online.2.chunks_exact(online.0 as usize))
++        {
++            assert_eq!(settings_row, &online_row[(online.0 - settings.0) as usize..]);
++        }
++    }
++
+     /// With the title's movies in `LARP_GFX_SAMPLES` (nothing of them is
+     /// kept), writes SELECT and its A button as the bar has them, and the
+     /// hint, drawn with the title's outlines, to `LARP_ROW_DUMP`.
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -284,10 +284,10 @@
+
+ /// Queues the LARP SETTINGS hint to follow the pause menu's native prompt bar.
+ /// Refreshing the input glyph or its art keeps the original entrance time.
+-pub fn show_pause_button(hint: ButtonHint, art: Option<ButtonArt>) {
++pub fn show_pause_button(hint: ButtonHint, art: Option<ButtonArt>, online: Option<ButtonHint>) {
+     let mut button = PAUSE_BUTTON.lock().unwrap_or_else(|e| e.into_inner());
+-    *button = Some(PauseButton { hint, art, closing: None });
+-    put_content(Place::Button, Content::Painted(painted::button::painter(hint, art)));
++    *button = Some(PauseButton { hint, art, online, closing: None });
++    put_content(Place::Button, Content::Painted(painted::button::painter(hint, art, online)));
+ }
+
+ /// Keeps rendering through the native bar's exit, or hides immediately under another menu.
+@@ -304,6 +304,7 @@
+ struct PauseButton {
+     hint: ButtonHint,
+     art: Option<ButtonArt>,
++    online: Option<ButtonHint>,
+     closing: Option<Instant>,
+ }
+
+@@ -324,7 +325,7 @@
+ fn redraw_pause_button() {
+     let button = PAUSE_BUTTON.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(button) = button.as_ref() {
+-        put_content(Place::Button, Content::Painted(painted::button::painter(button.hint, button.art)));
++        put_content(Place::Button, Content::Painted(painted::button::painter(button.hint, button.art, button.online)));
+     }
+ }
+
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -1105,10 +1105,14 @@
+         let keys = perf_key(keys);
+         // Use the same neutral readings for mod overlays, settings and pipeline prewarm.
+         crate::pausebutton::poll(paused);
++        let online_opened = crate::pausebutton::online_input(
++            pads.iter().flatten().any(|pad| pad.buttons & RIGHT_STICK != 0),
++            keys.iter().any(|key| key.virtual_key == crate::pausebutton::online_key()),
++        );
+         let overlay_blocks = OVERLAY_INPUT.blocks_poll(before_poll, || {
+             !keys.is_empty() || pads.iter().flatten().any(PadState::pressed) || mouse::host_buttons_held()
+         });
+-        let blocked = overlay_blocks || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
++        let blocked = online_opened || overlay_blocks || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+         // The controller remap, after the menu read the physical buttons.
+         let map = mouse::pad_map();
+         if !map.is_identity() {
+--- a/crates/larp-hle/src/pausebutton.rs
++++ b/crates/larp-hle/src/pausebutton.rs
+@@ -10,7 +10,7 @@
+ //! and is back in hand once it closes (B, or F10). `LARP_PAUSE_BUTTON=0`
+ //! turns the hint off.
+
+-use std::sync::{LazyLock, Mutex, PoisonError};
++use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
+ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+ use larp_gpu::overlay::{self, ButtonArt, ButtonHint};
+@@ -29,6 +29,27 @@
+ static PAUSED: AtomicBool = AtomicBool::new(false);
+ /// The hint the row was drawn with, as [`hint_code`] (0: none).
+ static HINT: AtomicU8 = AtomicU8::new(0);
++const ONLINE_KEY: u8 = b'O';
++static ONLINE: OnceLock<extern "system" fn(i32) -> i32> = OnceLock::new();
++static ONLINE_HELD: AtomicBool = AtomicBool::new(false);
++
++pub fn register_online(handler: extern "system" fn(i32) -> i32) {
++    let _ = ONLINE.set(handler);
++}
++
++/// Opens the registered hint on a fresh press of the displayed control.
++pub(crate) fn online_input(right_stick: bool, key: bool) -> bool {
++    let held = right_stick || key;
++    let fresh = !ONLINE_HELD.swap(held, Ordering::Relaxed);
++    if !fresh || !shows() {
++        return false;
++    }
++    let pad_prompt = shows_pad_button();
++    let activate = if pad_prompt { right_stick } else { key };
++    activate && ONLINE.get().is_some_and(|open| open(i32::from(pad_prompt)) != 0)
++}
++
++pub(crate) fn online_key() -> u8 { ONLINE_KEY }
+
+ /// The keys `controls.ini` binds to the pad's Y, read when the row is drawn.
+ static Y_KEYS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+@@ -39,7 +60,7 @@
+
+ /// Whether the row shows a pad's button (Y or the triangle), not a key cap.
+ fn shows_pad_button() -> bool {
+-    HINT.load(Ordering::Relaxed) / 4 != 3
++    (HINT.load(Ordering::Relaxed) & 0x7f) / 4 != 3
+ }
+
+ /// Whether a pad's Y opens the settings menu now: the row shows a pad's button.
+@@ -97,6 +118,7 @@
+         ButtonHint::Xbox => 1,
+         ButtonHint::PlayStation => 2,
+         ButtonHint::Key(_) => 3,
++        ButtonHint::RightStick => unreachable!("the settings hint never uses the right stick"),
+     };
+     let outlines = art.map_or(0, |art| 1 + u8::from(art.y_icon.is_some()));
+     device * 4 + outlines
+@@ -118,7 +140,8 @@
+     if PAUSED.swap(paused, Ordering::Relaxed) != paused {
+         tracing::info!(paused, flags = ?crate::mousehook::pause_flags(), "pause button: pause menu {}", if paused { "open" } else { "closed" });
+     }
+-    let covered = crate::settings::is_open() || crate::mapmouse::is_map_active();
++    let covered = crate::settings::is_open() || crate::mapmouse::is_map_active()
++        || crate::modules::gameinput::overlay_input_captured();
+     let show = paused && !covered;
+     let was = SHOWN.swap(show, Ordering::Relaxed);
+     if !show {
+@@ -131,10 +154,15 @@
+         return;
+     }
+     let (hint, art) = (hint(), art());
+-    let code = hint_code(hint, art);
++    let online = ONLINE.get().is_some();
++    let code = hint_code(hint, art) | if online { 0x80 } else { 0 };
+     if HINT.swap(code, Ordering::Relaxed) != code {
+         *Y_KEYS.lock().unwrap_or_else(PoisonError::into_inner) = y_keys();
+         tracing::info!(?hint, y_keys = ?Y_KEYS.lock().unwrap_or_else(PoisonError::into_inner), "pause button: drawn");
+-        overlay::show_pause_button(hint, art);
++        let online_hint = match hint {
++            ButtonHint::Key(_) => ButtonHint::Key(ONLINE_KEY as char),
++            _ => ButtonHint::RightStick,
++        };
++        overlay::show_pause_button(hint, art, online.then_some(online_hint));
+     }
+ }

@@ -24,9 +24,11 @@ Wait for the connected notice. If the connection fails, check the address, port 
 
 ## Browse public servers
 
-Press **Shift+F2** on a Larp build with overlay input capture to open the Online menu. Use **Up** and **Down** to select a server, **Enter** to join, or **Esc** to close the menu. The menu also has an option to refresh the directory and to join your configured server or return to Story.
+Pause the game and look for **LARP ONLINE** beside **LARP SETTINGS** at the bottom of the pause screen. Press the displayed control to open it. Use **Up** and **Down** to select a server, **Enter** to join, or **Esc** to close the menu. You can also refresh the directory, join your configured server, or return to Story.
 
-On an Xbox or XInput-compatible controller, hold **View** and press **D-pad Up** to open the menu. Release the shortcut, then use the **D-pad** or **left stick** to move, **A** to select, and **B** to go back.
+On wider windows, selecting a server shows its region, capacity, and any published rules beside the list. On smaller windows, the region and capacity appear below the list. The capacity is the server's player limit.
+
+The keyboard hint uses **O**. The controller hint uses a **right stick click (R3)**. In the menu, use the **D-pad** or **left stick** to move, **A** to select, and **B** to go back. The hint requires a [compatible Larp host build](LARP-PAUSE-HINT.md).
 
 You can also use **F4** or the PowerShell helper below. Run `/servers`, choose the number shown beside a server, then run `/join NUMBER`. Use `/servers PAGE` to change pages. Both ways of joining pin the certificate for the chosen server. An empty list means the directory has no eligible entries at that refresh. Private sessions still work by address or invite.
 
@@ -37,7 +39,7 @@ To browse a custom directory, set `servers` in `larp_online.ini` to its HTTPS UR
 | Input | Action |
 |---|---|
 | **F2** | Join the configured server or return to story |
-| **Shift+F2** or **View + D-pad Up** | Open the Online menu and browse servers |
+| **LARP ONLINE** on the pause screen | Open the Online menu and browse servers |
 | **F1** | Show or hide the Online HUD |
 | **F3** | Open chat. Type a message and press **Enter**. |
 | **F4** | Open commands. Press **Escape** to dismiss the bar. |

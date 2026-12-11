@@ -11,6 +11,8 @@ Larp Online is a community free-roam multiplayer mod for Larp. Friends can join 
 
 Press **F1** to toggle the Online HUD and **F2** to switch between story and the configured server. On a Larp build with overlay input capture, **F3** opens chat and **F4** starts a slash command. The Windows ZIP includes a [PowerShell command helper](docs/PLAYING.md#send-commands-from-powershell) for other Larp builds. Use the server and DLL from the same release.
 
+With the compatible host build, open **LARP ONLINE** from the game's pause screen. [Pause hint setup](docs/LARP-PAUSE-HINT.md)
+
 ## Server directory
 
 The hosting guide covers LAN sessions, remote friends, headless servers, relays, street races, and directory submissions. The directory checks submitted entries with a pinned certificate before listing them. [Hosting guide](docs/HOSTING.md) · [Server list](https://raw.githubusercontent.com/smacket-dev/LarpOnline/server-list/servers.json)

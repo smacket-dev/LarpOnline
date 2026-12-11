@@ -4,7 +4,7 @@
 //! premultiplied 32-bit ARGB bitmap so it never hooks or interferes with the
 //! game's D3D12/FSR/DLSS swapchain. Input uses a lightweight `GWLP_WNDPROC`
 //! subclass on the game window. F1 toggles the HUD, F2 switches Online/Story,
-//! F3 opens chat, F4 opens a command, and Shift+F2 opens the Online menu.
+//! F3 opens chat, F4 opens a command, and the Larp pause hint opens the Online menu.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX,
+    CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_BOLD, FW_NORMAL, HBITMAP, HDC,
     HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -286,14 +286,38 @@ pub(crate) fn request_menu() {
     }
 }
 
-pub(crate) fn pad_menu_focus() -> Option<bool> {
+fn register_pause_hint() {
+    type Register = unsafe extern "system" fn(extern "system" fn(i32) -> i32);
+    // SAFETY: the host export registers a process-lifetime handler for its pause hint.
+    let registered = unsafe {
+        let host = GetModuleHandleW(std::ptr::null());
+        GetProcAddress(host, c"LarpRegisterOnlinePauseHintV1".as_ptr().cast()).map(|entry| {
+            let register: Register = std::mem::transmute(entry);
+            register(open_from_pause_hint);
+        })
+    };
+    if registered.is_none() {
+        log::line("menu: this Larp build does not provide the Online pause hint");
+    }
+}
+
+extern "system" fn open_from_pause_hint(pad: i32) -> i32 {
+    let game = GAME_HWND.load(Ordering::Acquire) as HWND;
+    if game.is_null() || !game_focused_and_no_chat() || menu_open() {
+        return 0;
+    }
+    // SAFETY: this posts the request to the game's input thread.
+    unsafe { PostMessageW(game, WM_LARP_OPEN_MENU, if pad != 0 { 1 } else { 2 }, 0) }
+}
+
+pub(crate) fn pad_menu_focus() -> bool {
     let game = GAME_HWND.load(Ordering::Acquire) as HWND;
     if game.is_null() || unsafe { GetForegroundWindow() } != game
         || CHAT_OPEN.load(Ordering::Acquire)
     {
-        return None;
+        return false;
     }
-    Some(menu_open())
+    menu_open()
 }
 
 pub(crate) fn send_pad_action(action: PadAction) {
@@ -770,20 +794,19 @@ unsafe extern "system" fn game_subclass_proc(
     };
 
     if msg == WM_LARP_OPEN_MENU {
-        if menu_open() {
+        if wparam == 0 && menu_open() {
             close_menu("command");
         } else if game_focused_and_no_chat() {
-            open_menu(false);
+            open_menu(wparam == 1);
         }
         return 0;
     }
     if msg == WM_LARP_PAD_MENU {
         match (pad_menu_focus(), PadAction::from_message(wparam)) {
-            (Some(false), Some(PadAction::Open)) => open_menu(true),
-            (Some(true), Some(PadAction::Up)) => move_menu(-1, true),
-            (Some(true), Some(PadAction::Down)) => move_menu(1, true),
-            (Some(true), Some(PadAction::Confirm)) => confirm_menu(),
-            (Some(true), Some(PadAction::Back)) => close_menu("controller back"),
+            (true, Some(PadAction::Up)) => move_menu(-1, true),
+            (true, Some(PadAction::Down)) => move_menu(1, true),
+            (true, Some(PadAction::Confirm)) => confirm_menu(),
+            (true, Some(PadAction::Back)) => close_menu("controller back"),
             _ => {}
         }
         return 0;
@@ -832,9 +855,7 @@ unsafe extern "system" fn game_subclass_proc(
             wake_ui();
         }
         KeyAction::ToggleMode => {
-            // SAFETY: GetKeyState reads the modifier state for this thread's input message.
             if unsafe { GetKeyState(VK_SHIFT.into()) } < 0 {
-                open_menu(false);
                 return 0;
             }
             let allow = {
@@ -885,6 +906,9 @@ fn ensure_game_subclass() -> Option<HWND> {
     if prev != 0 {
         ORIG_WNDPROC.store(prev, Ordering::Release);
         GAME_HWND.store(found as isize, Ordering::Release);
+        if host_input_capture().is_some() {
+            register_pause_hint();
+        }
         log::line(&format!(
             "overlay: attached to game window {:#x}",
             found as usize
@@ -1034,6 +1058,10 @@ impl Surface {
     }
 
     fn draw_text(&mut self, x: i32, y: i32, text: &str, rgb: u32, bold: bool) -> i32 {
+        self.draw_text_fitted(x, y, self.w - x, text, rgb, bold)
+    }
+
+    fn draw_text_fitted(&mut self, x: i32, y: i32, width: i32, text: &str, rgb: u32, bold: bool) -> i32 {
         if text.is_empty() || self.bits.is_null() {
             return 0;
         }
@@ -1056,7 +1084,7 @@ impl Surface {
                 &mut rc,
                 DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
             );
-            let tw = (rc.right + 4).min((self.w - x).max(0));
+            let tw = (rc.right + 4).min(width).min((self.w - x).max(0));
             let th = (rc.bottom + 2).min((self.h - y).max(0));
             if tw > 0 && th > 0 {
                 let bmi = BITMAPINFO {
@@ -1100,7 +1128,7 @@ impl Surface {
                         wide.as_ptr(),
                         wide.len() as i32,
                         &mut draw_rc,
-                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                     );
 
                     let glyph_px =
@@ -1342,60 +1370,79 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
 }
 
 fn draw_online_menu(surface: &mut Surface, w: i32, h: i32, menu: &OnlineMenu, connection: &str) {
-    let panel_w = (w * 2 / 5).clamp(280, 520).min(w - 32);
-    let left = (w / 20).max(16);
-    let top = (h / 8).max(12);
-    let row_h = ((h - top - 102) / 8).clamp(17, 37);
-    let entries = menu.entries();
-    let capacity = ((h - top - 93) / row_h - 2).clamp(1, 5) as usize;
+    let margin = (w / 36).max(12);
+    let header = (h / 9).max(45);
+    let footer = (h / 15).max(32);
+    let row_h = (h / 15).clamp(20, 60);
+    let content_w = w - margin * 2;
+    let split = w >= 640;
+    let list_w = if split { content_w * 55 / 100 } else { content_w };
+    let content_bottom = h - footer - if split { 0 } else { 26 };
+    let capacity = ((content_bottom - header - 6) / row_h - 2).clamp(1, 8) as usize;
     let first = menu.selected.saturating_sub(2) / capacity * capacity;
-    let shown = entries.get(first..).unwrap_or(&[]).iter().take(capacity);
-    let status_y = top + 55;
-    let panel_h = 90 + row_h * (2 + shown.len() as i32);
-    let text_columns = ((panel_w - 24) / 8) as usize;
-
-    surface.fill_rect(0, 0, w, h, 0x8a19_0d20);
-    surface.fill_rect(left, top, panel_w, panel_h, 0xe428_192e);
-    surface.fill_rect(left, top, panel_w, 2, 0xfffd_74af);
-    surface.draw_text(left + 12, top + 10, "ONLINE", 0xfff7fc, true);
-    surface.draw_text(left + 12, top + 32, &ellipsize(connection, text_columns), 0xd5a2d4, false);
-
+    let entries = menu.entries();
+    let selected_entry = menu.selected.checked_sub(2).and_then(|index| entries.get(index));
     let mode = if connection == "Story" { "Join configured server" } else { "Return to Story" };
     let directory = match &menu.directory {
-        DirectoryView::Loading => "Loading servers…",
-        DirectoryView::Ready(entries) if entries.is_empty() => "Refresh directory · no servers listed",
-        DirectoryView::Ready(_) => "Refresh directory",
-        DirectoryView::Unavailable => "Refresh directory · unavailable",
+        DirectoryView::Loading => "Loading servers?",
+        _ => "Refresh directory",
     };
-    let rows = [(0, mode.to_owned()), (1, directory.to_owned())].into_iter().chain(
-        shown.enumerate().map(|(index, entry)| {
-            let label = if entry.region.is_empty() {
-                entry.name.clone()
-            } else {
-                format!("{}   ·   {}", entry.name, entry.region)
-            };
-            (first + index + 2, label)
-        }),
+
+    // Use the pink accent, pale selection, split information pane and fixed
+    // control hints established by Larp's settings layout.
+    surface.fill_rect(0, 0, w, h, 0xee22_142a);
+    surface.fill_rect(0, 0, w, 3, 0xfffd_74af);
+    surface.draw_text(margin, (header - 18) / 2, "ONLINE", 0xfff7fc, true);
+    surface.fill_rect(margin, header - 5, content_w, 1, 0x78d8_c4dc);
+
+    let rows = [(0, mode), (1, directory)].into_iter().chain(
+        entries.iter().skip(first).take(capacity).enumerate().map(|(offset, entry)| (first + offset + 2, entry.name.as_str())),
     );
-    let text_offset = (row_h - 15) / 2;
-    let mut y = status_y;
-    for (index, label) in rows {
+    for (row, (index, label)) in rows.enumerate() {
+        let y = header + row as i32 * row_h;
         let selected = index == menu.selected;
+        let ink = if selected { 0x291d2d } else { 0xfff7fc };
         if selected {
-            surface.fill_rect(left, y, panel_w, row_h, 0xfff6_dfef);
+            surface.fill_rect(margin, y, list_w, row_h - 1, 0xfffa_eaf5);
+            surface.fill_rect(margin + list_w - 4, y, 4, row_h - 1, 0xfffd_74af);
+        } else {
+            surface.fill_rect(margin, y + row_h - 1, list_w, 1, 0x30d8_c4dc);
         }
-        surface.draw_text(
-            left + 12, y + text_offset, &ellipsize(&label, text_columns),
-            if selected { 0x2b202d } else { 0xfff7fc }, selected,
-        );
-        y += row_h;
+        surface.draw_text_fitted(margin + 10, y + (row_h - 17) / 2, list_w - 24, label, ink, selected);
     }
-    let hints = if menu.pad_hints {
-        "D-pad/L stick  Move   A  Select   B  Back"
+
+    let (title, detail) = if let Some(entry) = selected_entry {
+        let capacity = format!("Up to {} players", entry.max_players);
+        let details = if entry.region.is_empty() { capacity } else { format!("{} ? {capacity}", entry.region) };
+        (entry.name.as_str(), details)
+    } else if menu.selected == 0 {
+        (mode, connection.to_owned())
     } else {
-        "↑ ↓  Move     Enter  Select     Esc  Back"
+        let status = match &menu.directory {
+            DirectoryView::Loading => "Loading the public directory".to_owned(),
+            DirectoryView::Unavailable => "The public directory is unavailable".to_owned(),
+            DirectoryView::Ready(entries) if entries.is_empty() => "No public servers are listed".to_owned(),
+            DirectoryView::Ready(entries) => format!("{} public servers", entries.len()),
+        };
+        (directory, status)
     };
-    surface.draw_text(left + 12, y + 9, hints, 0xf1e1ef, false);
+    if split {
+        let details_x = margin * 2 + list_w;
+        let details_w = w - details_x - margin;
+        surface.draw_text_fitted(details_x, header + 8, details_w, title, 0xfff7fc, true);
+        surface.draw_text_fitted(details_x, header + 32, details_w, &detail, 0xd8c4dc, false);
+        if let Some(entry) = selected_entry {
+            surface.draw_text_fitted(details_x, header + 59, details_w, &entry.rules, 0xd8c4dc, false);
+        }
+    } else {
+        surface.draw_text_fitted(margin, content_bottom + 4, content_w, &detail, 0xd8c4dc, false);
+    }
+
+    let footer_y = h - footer;
+    surface.fill_rect(0, footer_y, w, footer, 0xb019_0f20);
+    let hints = if menu.pad_hints { "D-pad / L stick   Move     A   Select     B   Back" }
+        else { "? ?   Move     Enter   Select     Esc   Back" };
+    surface.draw_text_fitted(margin, footer_y + (footer - 17) / 2, content_w, hints, 0xfff7fc, false);
 }
 
 fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
@@ -1527,7 +1574,7 @@ fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
             surface.draw_text(
                 status.x + 14,
                 y,
-                "Shift+F2 Menu · F2 Mode · F3 Chat",
+                "Pause menu: Larp Online · F3 Chat",
                 0x87919e,
                 false,
             );
@@ -1719,7 +1766,7 @@ fn ui_thread() {
         return;
     }
     OVERLAY_HWND.store(hwnd as isize, Ordering::Release);
-    log::line("overlay: ready (F1 HUD, F2 mode, Shift+F2 menu, F3 chat, F4 command)");
+    log::line("overlay: ready (F1 HUD, F2 mode, F3 chat, F4 command)");
     unsafe { SetTimer(hwnd, TIMER_TICK, 50, None) };
 
     let mut surface = Surface::new();
@@ -1812,6 +1859,34 @@ mod tests {
         assert_eq!(menu.selected, 2);
         menu.move_selection(-1);
         assert_eq!(menu.selected, 1);
+    }
+
+    #[test]
+    fn online_menu_draws_the_selected_server_above_the_footer() {
+        let entries: Vec<_> = (0..17).map(|number| BrowserEntry {
+            name: format!("Server {number} with a long name for the available space"),
+            region: "North America".into(),
+            address: "relay.example.invalid:7789".into(),
+            fingerprint: "a".repeat(64),
+            max_players: 8,
+            rules: "Free roam".into(),
+        }).collect();
+        let menu = OnlineMenu {
+            selected: 18, request: 1, directory: DirectoryView::Ready(entries.into()), pad_hints: true,
+        };
+        let mut surface = Surface::new();
+        for (w, h) in [(320, 200), (1280, 720)] {
+            assert!(surface.ensure_size(w, h));
+            surface.clear();
+            draw_online_menu(&mut surface, w, h, &menu, "Story");
+            // The DIB owns w by h pixels, with one top-down row per w pixels.
+            let pixels = unsafe { std::slice::from_raw_parts(surface.bits, (w * h) as usize) };
+            let margin = (w / 36).max(12) as usize;
+            let selected_rows: Vec<_> = pixels.chunks_exact(w as usize).enumerate()
+                .filter_map(|(index, row)| (row[margin] == 0xfffa_eaf5).then_some(index)).collect();
+            assert_eq!(selected_rows.len(), (h / 15).clamp(20, 60) as usize - 1);
+            assert!(selected_rows.last().copied().unwrap() < (h - (h / 15).max(32)) as usize);
+        }
     }
 
     #[test]
