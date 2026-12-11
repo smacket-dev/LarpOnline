@@ -87,6 +87,11 @@ pub fn valid_world(w: WorldState) -> bool {
 }
 
 pub const PROLOGUE_PROGRAM: u32 = 0xb5dd_d565;
+// State IDs declared by the supported build's introprologue script layout.
+const PROLOGUE_PHASES: [u32; 11] = [
+    0x08f2_445f, 0x2ed3_a984, 0x88de_9033, 0x0875_4e45, 0xc44a_908a, 0x3aef_206e,
+    0x1e76_19cc, 0x2396_37d7, 0xe925_3f66, 0x5d40_b28d, 0xdeba_5d58,
+];
 
 /// Current phase of a native mission instance in the host's game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +103,7 @@ pub struct MissionPhase {
 
 impl MissionPhase {
     pub fn is_valid(self) -> bool {
-        self.program == PROLOGUE_PROGRAM && self.instance != 0 && self.phase != 0
+        self.program == PROLOGUE_PROGRAM && self.instance != 0 && PROLOGUE_PHASES.contains(&self.phase)
     }
 }
 
@@ -729,6 +734,26 @@ mod tests {
         assert_eq!(Control::decode(&Control::SendHit { target: 1, weapon: 0, amount: -5.0 }.encode()), Err(Malformed));
         assert_eq!(Control::decode(&Control::FoundSecret { zone: 0 }.encode()), Err(Malformed));
         assert_eq!(Control::decode(&Control::SecretFound { id: 0, zone: 1 }.encode()), Err(Malformed));
+    }
+
+    #[test]
+    fn mission_control_accepts_only_authored_prologue_phases() {
+        let opening = MissionPhase { program: PROLOGUE_PROGRAM, instance: 32, phase: PROLOGUE_PHASES[0] };
+        for phase in PROLOGUE_PHASES {
+            let state = MissionPhase { phase, ..opening };
+            let frame = Control::Mission { host: 1, phase: Some(state) };
+            assert_eq!(Control::decode(&frame.encode()), Ok(frame));
+        }
+        for state in [
+            MissionPhase { phase: 0xdead_beef, ..opening },
+            MissionPhase { program: 0xf024_c932, ..opening },
+            MissionPhase { instance: 0, ..opening },
+        ] {
+            let update = Control::SetMission(Some(state));
+            assert_eq!(Control::decode(&update.encode()), Err(Malformed));
+        }
+        let clear = Control::Mission { host: 1, phase: None };
+        assert_eq!(Control::decode(&clear.encode()), Ok(clear));
     }
 
     #[test]
