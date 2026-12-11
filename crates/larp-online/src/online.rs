@@ -28,11 +28,13 @@ struct MissionSync {
     host: u16,
     sent_phase: Option<MissionPhase>,
     missing_once: bool,
+    revision: u32,
+    host_phase: Option<MissionPhase>,
+    reported_phase: Option<MissionPhase>,
 }
 
-static MISSION: Mutex<MissionSync> = Mutex::new(MissionSync {
-    host: 0, sent_phase: None, missing_once: false,
-});
+static MISSION: std::sync::LazyLock<Mutex<MissionSync>> =
+    std::sync::LazyLock::new(|| Mutex::new(MissionSync::default()));
 static LOCAL_PROLOGUE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn local_prologue_active() -> bool {
@@ -162,13 +164,18 @@ fn on_event(e: Event, has_profile_key: bool) {
         Event::AmbientSource(id) => crate::puppet::ambient_source(id),
         Event::Ambient { source, frame } => crate::puppet::receive_ambient(source, frame),
         Event::Arena(arena) => crate::arena::receive(arena),
-        Event::Mission { host, phase } => {
+        Event::Mission { host, revision, phase, ready } => {
             let mut mission = MISSION.lock().unwrap_or_else(|e| e.into_inner());
             if mission.host != host {
                 *mission = MissionSync { host, ..MissionSync::default() };
             }
+            if mission.revision != revision {
+                mission.revision = revision;
+                mission.reported_phase = None;
+            }
+            mission.host_phase = phase;
             if let Some(phase) = phase {
-                log::line(&format!("mission: host={host} program={:#010x} instance={} phase={:#010x}",
+                log::line(&format!("mission: host={host} program={:#010x} instance={} phase={:#010x} aligned guests={ready:?}",
                     phase.program, phase.instance, phase.phase));
             } else {
                 log::line(&format!("mission: host={host} has no active native mission"));
@@ -693,8 +700,14 @@ pub(crate) fn poll_mission() {
         LOCAL_PROLOGUE.store(false, Ordering::Release);
         None
     };
-    if mission.host == id && phase != mission.sent_phase && client.send_mission(phase).is_ok() {
-        mission.sent_phase = phase;
+    if mission.host == id {
+        if phase != mission.sent_phase && client.send_mission(phase).is_ok() {
+            mission.sent_phase = phase;
+        }
+    } else if mission.host_phase.is_some() && phase != mission.reported_phase
+        && client.observe_mission(mission.host, mission.revision, phase).is_ok()
+    {
+        mission.reported_phase = phase;
     }
 }
 

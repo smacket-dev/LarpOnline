@@ -174,6 +174,8 @@ struct Hub {
     world: Option<WorldState>,
     mission_host: Option<u16>,
     mission_phase: Option<MissionPhase>,
+    mission_revision: u32,
+    mission_ready: std::collections::BTreeSet<u16>,
     doors: BTreeMap<u64, bool>,
     opts: ServerOptions,
     status: Arc<Mutex<ServerStatus>>,
@@ -197,6 +199,8 @@ impl Hub {
             world: None,
             mission_host: None,
             mission_phase: None,
+            mission_revision: 0,
+            mission_ready: std::collections::BTreeSet::new(),
             doors: BTreeMap::new(),
             opts,
             status,
@@ -236,12 +240,26 @@ impl Hub {
         true
     }
 
+    fn mission_frame(&self) -> Option<Control> {
+        Some(Control::Mission {
+            host: self.mission_host?, revision: self.mission_revision, phase: self.mission_phase,
+            ready: self.mission_ready.iter().copied().collect(),
+        })
+    }
+
     fn broadcast_mission(&self) {
-        if let Some(host) = self.mission_host {
+        if let Some(frame) = self.mission_frame() {
             for peer in self.peers.values() {
-                peer.send_control(Control::Mission { host, phase: self.mission_phase });
+                peer.send_control(frame.clone());
             }
         }
+    }
+
+    fn set_mission(&mut self, phase: Option<MissionPhase>) {
+        self.mission_phase = phase;
+        self.mission_revision = self.mission_revision.wrapping_add(1);
+        self.mission_ready.clear();
+        self.broadcast_mission();
     }
 
     fn sync_status(&self) {
@@ -817,8 +835,20 @@ async fn player(
                     {
                         let mut hub = hub.lock().unwrap();
                         if hub.mission_host == Some(id) && hub.mission_phase != phase {
-                            hub.mission_phase = phase;
-                            hub.broadcast_mission();
+                            hub.set_mission(phase);
+                        }
+                    }
+                    tokio::time::sleep(CHAT_INTERVAL).await;
+                }
+                Ok(Control::ObserveMission { host, revision, phase }) => {
+                    {
+                        let mut hub = hub.lock().unwrap();
+                        if id != host && hub.mission_host == Some(host) && hub.mission_revision == revision
+                            && let Some(host_phase) = hub.mission_phase
+                        {
+                            let ready = phase.is_some_and(|guest| guest.program == host_phase.program && guest.phase == host_phase.phase);
+                            let changed = if ready { hub.mission_ready.insert(id) } else { hub.mission_ready.remove(&id) };
+                            if changed { hub.broadcast_mission(); }
                         }
                     }
                     tokio::time::sleep(CHAT_INTERVAL).await;
@@ -876,7 +906,8 @@ async fn player(
         }
         if hub.mission_host == Some(id) {
             hub.mission_host = hub.peers.keys().copied().min();
-            hub.mission_phase = None;
+            hub.set_mission(None);
+        } else if hub.mission_ready.remove(&id) {
             hub.broadcast_mission();
         }
         hub.assign_ambient_source();
@@ -925,8 +956,10 @@ fn insert_peer(
         profile_id, discovered_zones: HashSet::new(),
     });
     if !hub.opts.public {
-        let host = *hub.mission_host.get_or_insert(id);
-        hub.peers[&id].send_control(Control::Mission { host, phase: hub.mission_phase });
+        hub.mission_host.get_or_insert(id);
+        if let Some(frame) = hub.mission_frame() {
+            hub.peers[&id].send_control(frame);
+        }
     }
     if !hub.assign_ambient_source() && hub.ambient_source != 0 {
         hub.peers[&id].send_control(Control::AmbientSource { id: hub.ambient_source });

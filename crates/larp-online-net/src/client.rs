@@ -60,7 +60,7 @@ pub enum Event {
     AmbientSource(u16),
     Ambient { source: u16, frame: AmbientFrame },
     Arena(crate::arena::Arena),
-    Mission { host: u16, phase: Option<MissionPhase> },
+    Mission { host: u16, revision: u32, phase: Option<MissionPhase>, ready: Vec<u16> },
     Hit { attacker: u16, target: u16, weapon: u32, amount: f32 },
     SecretFound { id: u16, zone: u32 },
     Peer { id: u16, state: State },
@@ -208,7 +208,7 @@ async fn run(
                 Ok(Control::Door { hash, open }) => events(Event::Door { hash, open }),
                 Ok(Control::AmbientSource { id }) => events(Event::AmbientSource(id)),
                 Ok(Control::Arena(arena)) => events(Event::Arena(arena)),
-                Ok(Control::Mission { host, phase }) => events(Event::Mission { host, phase }),
+                Ok(Control::Mission { host, revision, phase, ready }) => events(Event::Mission { host, revision, phase, ready }),
                 Ok(Control::Hit { attacker, target, weapon, amount }) => {
                     events(Event::Hit { attacker, target, weapon, amount });
                 }
@@ -316,6 +316,13 @@ impl Client {
             return Err("invalid native mission phase");
         }
         self.queue_control(Control::SetMission(phase))
+    }
+
+    pub fn observe_mission(&self, host: u16, revision: u32, phase: Option<MissionPhase>) -> Result<(), &'static str> {
+        if phase.is_some_and(|phase| !phase.is_valid()) {
+            return Err("invalid observed mission phase");
+        }
+        self.queue_control(Control::ObserveMission { host, revision, phase })
     }
 
     /// Reports a weapon hit on remote peer `target`.

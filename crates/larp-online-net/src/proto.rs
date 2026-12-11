@@ -11,7 +11,7 @@
 //!
 //! Little-endian throughout; strings are a `u8` length and UTF-8.
 
-pub const PROTOCOL: u16 = 17;
+pub const PROTOCOL: u16 = 18;
 pub const AMBIENT_LIMIT: usize = 8;
 pub const TRAFFIC_LIMIT: usize = 6;
 pub const TRAFFIC_SEATS: usize = 8;
@@ -182,7 +182,8 @@ pub enum Control {
     AmbientSource { id: u16 },
     Arena(crate::arena::Arena),
     SetMission(Option<MissionPhase>),
-    Mission { host: u16, phase: Option<MissionPhase> },
+    Mission { host: u16, revision: u32, phase: Option<MissionPhase>, ready: Vec<u16> },
+    ObserveMission { host: u16, revision: u32, phase: Option<MissionPhase> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -447,9 +448,20 @@ impl Control {
                 out.push(21);
                 put_mission(&mut out, *phase);
             }
-            Control::Mission { host, phase } => {
+            Control::Mission { host, revision, phase, ready } => {
                 out.push(22);
                 out.extend_from_slice(&host.to_le_bytes());
+                out.extend_from_slice(&revision.to_le_bytes());
+                put_mission(&mut out, *phase);
+                out.push(ready.len() as u8);
+                for id in ready {
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+            }
+            Control::ObserveMission { host, revision, phase } => {
+                out.push(23);
+                out.extend_from_slice(&host.to_le_bytes());
+                out.extend_from_slice(&revision.to_le_bytes());
                 put_mission(&mut out, *phase);
             }
         }
@@ -529,7 +541,27 @@ impl Control {
             22 => {
                 let host = r.u16()?;
                 if host == 0 { return Err(Malformed); }
-                Control::Mission { host, phase: r.mission()? }
+                let revision = r.u32()?;
+                let phase = r.mission()?;
+                let len = usize::from(r.u8()?);
+                if len >= crate::server::MAX_PLAYERS || (phase.is_none() && len != 0) {
+                    return Err(Malformed);
+                }
+                let mut ready = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let player = r.u16()?;
+                    if player == 0 || player == host || ready.last().is_some_and(|&last| player <= last) {
+                        return Err(Malformed);
+                    }
+                    ready.push(player);
+                }
+                Control::Mission { host, revision, phase, ready }
+            }
+            23 => {
+                let host = r.u16()?;
+                let revision = r.u32()?;
+                if host == 0 { return Err(Malformed); }
+                Control::ObserveMission { host, revision, phase: r.mission()? }
             }
             _ => return Err(Malformed),
         };
@@ -741,7 +773,7 @@ mod tests {
         let opening = MissionPhase { program: PROLOGUE_PROGRAM, instance: 32, phase: PROLOGUE_PHASES[0] };
         for phase in PROLOGUE_PHASES {
             let state = MissionPhase { phase, ..opening };
-            let frame = Control::Mission { host: 1, phase: Some(state) };
+            let frame = Control::Mission { host: 1, revision: 12, phase: Some(state), ready: vec![2, 3] };
             assert_eq!(Control::decode(&frame.encode()), Ok(frame));
         }
         for state in [
@@ -752,8 +784,14 @@ mod tests {
             let update = Control::SetMission(Some(state));
             assert_eq!(Control::decode(&update.encode()), Err(Malformed));
         }
-        let clear = Control::Mission { host: 1, phase: None };
+        let clear = Control::Mission { host: 1, revision: 13, phase: None, ready: vec![] };
         assert_eq!(Control::decode(&clear.encode()), Ok(clear));
+        let report = Control::ObserveMission { host: 1, revision: 13, phase: Some(opening) };
+        assert_eq!(Control::decode(&report.encode()), Ok(report));
+        for ready in [vec![0], vec![1], vec![2, 2], vec![3, 2], (2..10).collect()] {
+            let frame = Control::Mission { host: 1, revision: 12, phase: Some(opening), ready };
+            assert_eq!(Control::decode(&frame.encode()), Err(Malformed));
+        }
     }
 
     #[test]

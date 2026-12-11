@@ -112,9 +112,9 @@ pub async fn query(
 }
 
 fn validate_status(response: Control, expected_capacity: usize) -> Result<(), String> {
-    // Playtest 4 still uses protocol 16 and the same pinned directory query.
+    // All protocols since Playtest 4 use the same pinned directory query.
     match response {
-        Control::DirectoryStatus { protocol, .. } if !matches!(protocol, 16 | PROTOCOL) => {
+        Control::DirectoryStatus { protocol, .. } if !(16..=PROTOCOL).contains(&protocol) => {
             Err(format!("protocol {protocol} is unsupported by the directory"))
         }
         Control::DirectoryStatus { players, max_players, .. } => {

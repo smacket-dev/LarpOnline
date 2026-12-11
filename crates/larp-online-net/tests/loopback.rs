@@ -44,36 +44,68 @@ async fn private_mission_follows_host_and_clears_on_handoff() {
             }
         }).await.expect("expected private mission event");
     }
+    let mission = |host, revision, phase, ready: &[u16]| Event::Mission { host, revision, phase, ready: ready.to_vec() };
     let (host, host_log) = spawn("Host");
-    wait(&host_log, |e| *e == Event::Mission { host: 1, phase: None }).await;
+    wait(&host_log, |e| *e == mission(1, 0, None, &[])).await;
 
     let opening = MissionPhase { program: PROLOGUE_PROGRAM, instance: 44, phase: 0x2ed3_a984 };
     let next = MissionPhase { phase: 0x88de_9033, ..opening };
     host.send_mission(Some(opening)).unwrap();
-    wait(&host_log, |e| *e == Event::Mission { host: 1, phase: Some(opening) }).await;
+    wait(&host_log, |e| *e == mission(1, 1, Some(opening), &[])).await;
 
     let (guest, guest_log) = spawn("Guest");
-    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: Some(opening) }).await;
+    wait(&guest_log, |e| *e == mission(1, 1, Some(opening), &[])).await;
     guest.send_mission(Some(next)).unwrap();
-    guest.send_chat("guest update processed").unwrap();
-    wait(&host_log, |e| matches!(e, Event::Chat { text, .. } if text == "guest update processed")).await;
-    assert!(!guest_log.lock().unwrap().contains(&Event::Mission { host: 1, phase: Some(next) }));
+    let guest_opening = MissionPhase { instance: 92, ..opening };
+    let guest_next = MissionPhase { instance: 92, ..next };
+    guest.observe_mission(1, 1, Some(guest_next)).unwrap();
+    guest.send_chat("mismatched phase processed").unwrap();
+    wait(&host_log, |e| matches!(e, Event::Chat { text, .. } if text == "mismatched phase processed")).await;
+    assert!(!host_log.lock().unwrap().contains(&mission(1, 1, Some(opening), &[2])));
+    guest.observe_mission(1, 1, Some(guest_opening)).unwrap();
+    wait(&host_log, |e| *e == mission(1, 1, Some(opening), &[2])).await;
+    assert!(!guest_log.lock().unwrap().iter().any(|e| matches!(e,
+        Event::Mission { host: 1, phase: Some(phase), .. } if *phase == next
+    )));
 
+    let (observer, observer_log) = spawn("Observer");
+    wait(&observer_log, |e| *e == mission(1, 1, Some(opening), &[2])).await;
     host.send_mission(Some(next)).unwrap();
-    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: Some(next) }).await;
+    wait(&guest_log, |e| *e == mission(1, 2, Some(next), &[])).await;
+    guest.observe_mission(1, 1, Some(guest_next)).unwrap();
+    guest.send_chat("stale readiness processed").unwrap();
+    wait(&host_log, |e| matches!(e, Event::Chat { text, .. } if text == "stale readiness processed")).await;
+    assert!(!host_log.lock().unwrap().contains(&mission(1, 2, Some(next), &[2])));
+    guest.observe_mission(1, 2, Some(guest_next)).unwrap();
+    wait(&observer_log, |e| *e == mission(1, 2, Some(next), &[2])).await;
+    observer_log.lock().unwrap().retain(|e| *e != mission(1, 2, Some(next), &[]));
+    guest.observe_mission(1, 2, None).unwrap();
+    wait(&observer_log, |e| *e == mission(1, 2, Some(next), &[])).await;
+    guest.observe_mission(1, 2, Some(guest_next)).unwrap();
+    observer.observe_mission(1, 2, Some(MissionPhase { instance: 13, ..next })).unwrap();
+    wait(&host_log, |e| *e == mission(1, 2, Some(next), &[2, 3])).await;
+    tokio::task::spawn_blocking(move || observer.stop()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let restored = host_log.lock().unwrap().iter()
+                .skip_while(|e| **e != Event::Left { id: 3 })
+                .any(|e| *e == mission(1, 2, Some(next), &[2]));
+            if restored { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("departed guest removed from mission roster");
     host.send_mission(None).unwrap();
-    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: None }).await;
+    wait(&guest_log, |e| *e == mission(1, 3, None, &[])).await;
     let retry = MissionPhase { instance: 45, ..opening };
     host.send_mission(Some(retry)).unwrap();
-    wait(&guest_log, |e| *e == Event::Mission { host: 1, phase: Some(retry) }).await;
+    wait(&guest_log, |e| *e == mission(1, 4, Some(retry), &[])).await;
 
     tokio::task::spawn_blocking(move || host.stop()).await.unwrap();
-    wait(&guest_log, |e| *e == Event::Mission { host: 2, phase: None }).await;
+    wait(&guest_log, |e| *e == mission(2, 5, None, &[])).await;
     let (late, late_log) = spawn("Late guest");
-    wait(&late_log, |e| *e == Event::Mission { host: 2, phase: None }).await;
+    wait(&late_log, |e| *e == mission(2, 5, None, &[])).await;
     guest.send_mission(Some(opening)).unwrap();
-    wait(&late_log, |e| *e == Event::Mission { host: 2, phase: Some(opening) }).await;
-
+    wait(&late_log, |e| *e == mission(2, 6, Some(opening), &[])).await;
     tokio::task::spawn_blocking(move || { guest.stop(); late.stop(); }).await.unwrap();
     endpoint.close(0u32.into(), b"done");
 }
