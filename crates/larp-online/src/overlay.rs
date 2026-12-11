@@ -191,6 +191,7 @@ static LISTED_INVITES: Mutex<Vec<(usize, InviteCode)>> = Mutex::new(Vec::new());
 static SERVER_LIST_REFRESH: Mutex<()> = Mutex::new(());
 static MENU: Mutex<Option<OnlineMenu>> = Mutex::new(None);
 static MENU_REQUEST: AtomicU64 = AtomicU64::new(1);
+static PAUSE_HINT_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 enum DirectoryView {
@@ -296,7 +297,10 @@ fn register_pause_hint() {
             register(open_from_pause_hint);
         })
     };
-    if registered.is_none() {
+    if registered.is_some() {
+        PAUSE_HINT_REGISTERED.store(true, Ordering::Release);
+        log::line("menu: registered the Larp Online pause hint");
+    } else {
         log::line("menu: this Larp build does not provide the Online pause hint");
     }
 }
@@ -1574,7 +1578,11 @@ fn render(overlay_hwnd: HWND, game_hwnd: HWND, surface: &mut Surface) {
             surface.draw_text(
                 status.x + 14,
                 y,
-                "Pause menu: Larp Online · F3 Chat",
+                if PAUSE_HINT_REGISTERED.load(Ordering::Acquire) {
+                    "Pause menu: Larp Online · F3 Chat"
+                } else {
+                    "F2 Mode · F3 Chat"
+                },
                 0x87919e,
                 false,
             );
