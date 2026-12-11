@@ -226,6 +226,12 @@ async fn street_race_scores_ordered_checkpoints_and_reports_finish_and_dnf() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     a.send_chat("/race start").unwrap();
     wait(b_log.clone(), "starts in 5 seconds").await;
+    *a_at.lock().unwrap() = [0.0, 10.0, 0.0];
+    wait(a_log.clone(), "Countdown canceled").await;
+    wait(b_log.clone(), "Countdown canceled").await;
+    *a_at.lock().unwrap() = [0.0; 3];
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    a.send_chat("/race start").unwrap();
     wait(a_log.clone(), "Go!").await;
     wait(a_log.clone(), "Checkpoint 1/2").await;
 
@@ -233,8 +239,16 @@ async fn street_race_scores_ordered_checkpoints_and_reports_finish_and_dnf() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(!a_log.lock().unwrap().iter().any(|e| matches!(e, Event::Chat { text, .. } if text.contains("finished in"))));
     *a_at.lock().unwrap() = [0.0, 15.0, 0.0];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!a_log.lock().unwrap().iter().any(|e| matches!(e, Event::Chat { text, .. } if text.contains("Checkpoint 2/2"))));
+    *a_at.lock().unwrap() = [0.0, 10.0, 0.0];
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    *a_at.lock().unwrap() = [0.0, 15.0, 0.0];
     wait(a_log.clone(), "Checkpoint 2/2").await;
-    *a_at.lock().unwrap() = [0.0, 35.0, 0.0];
+    for y in [22.0, 29.0, 35.0] {
+        *a_at.lock().unwrap() = [0.0, y, 0.0];
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
     wait(b_log.clone(), "finished in").await;
     b.send_chat("/race leave").unwrap();
     wait(a_log.clone(), "Race ended").await;

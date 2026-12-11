@@ -121,7 +121,7 @@ Use the matching server and DLL with the [profile setup](docs/PLAYING.md#resume-
 
 ## Verify a street race
 
-Set up three zones using the [hosting guide](docs/HOSTING.md#create-a-street-race). Join from two game clients and register both drivers with `/race join`. With one car outside the start zone, confirm `/race start` reports that the drivers are unready. Move both cars into the zone, start the countdown, and wait for **Go!**.
+Set up three zones using the [hosting guide](docs/HOSTING.md#create-a-street-race). Join from two game clients and register both drivers with `/race join`. With one car outside the start zone, confirm `/race start` reports that the drivers are unready. Move both cars into the zone, start the countdown, and have one driver leave early. Both players should receive a cancellation notice. Restage and start again. Wait for **Go!** and confirm the first checkpoint appears for both drivers.
 
 Have one driver visit the finish before the middle checkpoint. Confirm that the HUD still points to the middle checkpoint. Have that driver visit the middle checkpoint and then finish. Have the second driver withdraw with `/race leave`. Confirm `/race results` reports one timed finish and one DNF.
 

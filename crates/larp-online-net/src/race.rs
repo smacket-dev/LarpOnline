@@ -168,11 +168,17 @@ struct Entry {
     withdrawn: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Phase {
+    Lobby,
+    Countdown { ends_at: Instant },
+    Running { started_at: Instant },
+}
+
 pub(crate) struct Race {
     course: Course,
     entries: BTreeMap<u16, Entry>,
-    green: Option<Instant>,
-    go_announced: bool,
+    phase: Phase,
     results: Vec<String>,
 }
 
@@ -181,8 +187,7 @@ impl Race {
         Self {
             course,
             entries: BTreeMap::new(),
-            green: None,
-            go_announced: false,
+            phase: Phase::Lobby,
             results: Vec::new(),
         }
     }
@@ -191,12 +196,12 @@ impl Race {
         let mut notices = self.tick(now);
         let response = match args.to_ascii_lowercase().as_str() {
             "" | "status" => {
-                let state = match self.green {
-                    Some(green) if now < green => {
-                        format!("Starts in {:.1}s", green.duration_since(now).as_secs_f32())
+                let state = match self.phase {
+                    Phase::Countdown { ends_at } => {
+                        format!("Starts in {:.1}s", ends_at.saturating_duration_since(now).as_secs_f32())
                     }
-                    Some(_) => "In progress".into(),
-                    None => format!(
+                    Phase::Running { .. } => "In progress".into(),
+                    Phase::Lobby => format!(
                         "Lobby with {} racers. Use /race join, then /race start",
                         self.entries.len()
                     ),
@@ -220,7 +225,9 @@ impl Race {
                     return notices;
                 }
             }
-            "join" if self.green.is_some() => Notice::one(id, "A race is already underway"),
+            "join" | "start" if !matches!(self.phase, Phase::Lobby) => {
+                Notice::one(id, "A race is already underway")
+            }
             "join" => {
                 self.entries.entry(id).or_insert_with(|| Entry {
                     name: name.into(),
@@ -239,23 +246,12 @@ impl Race {
                 notices.extend(self.depart(id));
                 Notice::one(id, "Left the race")
             }
-            "start" if self.green.is_some() => Notice::one(id, "A race is already underway"),
             "start" if !self.entries.contains_key(&id) || self.entries.len() < 2 => {
                 Notice::one(id, "Join the race with at least one other driver first")
             }
             "start" => {
-                let start = self.course.gates[0];
-                let mut vehicles = std::collections::HashSet::new();
-                let ready = self.entries.values().all(|entry| {
-                    entry.previous.is_some_and(|last| {
-                        now.duration_since(last.time) <= SNAPSHOT_AGE
-                            && start.hit(last.position, None)
-                            && vehicles.insert(last.vehicle)
-                    })
-                });
-                if ready {
-                    self.green = Some(now + COUNTDOWN);
-                    self.go_announced = false;
+                if self.start_ready(now) {
+                    self.phase = Phase::Countdown { ends_at: now + COUNTDOWN };
                     Notice::all(format!(
                         "{} starts in 5 seconds. Stay inside the start zone",
                         self.course.name
@@ -271,6 +267,23 @@ impl Race {
         };
         notices.push(response);
         notices
+    }
+
+    fn start_ready(&self, now: Instant) -> bool {
+        let start = self.course.gates[0];
+        let mut vehicles = std::collections::HashSet::new();
+        self.entries.values().all(|entry| {
+            entry.previous.is_some_and(|last| {
+                now.duration_since(last.time) <= SNAPSHOT_AGE
+                    && start.hit(last.position, None)
+                    && vehicles.insert(last.vehicle)
+            })
+        })
+    }
+
+    fn cancel_start(&mut self, reason: &str) -> Vec<Notice> {
+        self.phase = Phase::Lobby;
+        vec![Notice::all(format!("Countdown canceled. {reason} Restage and use /race start"))]
     }
 
     fn target(&self, id: u16, index: usize) -> Notice {
@@ -299,14 +312,30 @@ impl Race {
         };
         let sample = DrivingSample::from_state(state, now);
         let previous = std::mem::replace(&mut entry.previous, sample);
-        let (Some(green), Some(sample)) = (self.green, sample) else {
-            return Vec::new();
-        };
-        if now < green || now.duration_since(green) >= RUN_LIMIT {
+        if matches!(self.phase, Phase::Countdown { .. }) {
+            if !sample.zip(previous).is_some_and(|(sample, previous)| {
+                sample.vehicle == previous.vehicle
+                    && now.duration_since(previous.time) <= SNAPSHOT_AGE
+                    && self.course.gates[0].hit(sample.position, None)
+            }) {
+                return self.cancel_start("A driver left the start zone or changed vehicles.");
+            }
             return Vec::new();
         }
-        let previous = previous.filter(|&last| last.time >= green && sample.contiguous_with(last));
-        if !self.course.gates[entry.next].hit(sample.position, previous.map(|last| last.position)) {
+        let (Phase::Running { started_at }, Some(sample)) = (self.phase, sample) else {
+            return Vec::new();
+        };
+        let time = now.duration_since(started_at);
+        if time >= RUN_LIMIT {
+            return Vec::new();
+        }
+        let gate = self.course.gates[entry.next];
+        let crossed = previous.is_some_and(|last| {
+            sample.contiguous_with(last)
+                && !gate.hit(last.position, None)
+                && gate.hit(sample.position, Some(last.position))
+        });
+        if !crossed {
             return Vec::new();
         }
         entry.next += 1;
@@ -314,7 +343,6 @@ impl Race {
         if next < self.course.gates.len() {
             return vec![self.target(id, next)];
         }
-        let time = now.duration_since(green);
         entry.result = Some(time);
         let mut notices = vec![Notice::all(format!(
             "{} (#{id}) finished in {:.2}s",
@@ -326,45 +354,47 @@ impl Race {
     }
 
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<Notice> {
-        let Some(green) = self.green else {
-            return Vec::new();
-        };
-        if now < green {
-            return Vec::new();
-        }
-        if now.duration_since(green) >= RUN_LIMIT {
-            for entry in self
-                .entries
-                .values_mut()
-                .filter(|entry| entry.result.is_none())
-            {
-                entry.withdrawn = true;
+        match self.phase {
+            Phase::Countdown { .. } if !self.start_ready(now) => {
+                self.cancel_start("A driver lost connection or stopped sending movement.")
             }
-            return self.finish_if_ready();
-        }
-        if self.go_announced {
-            Vec::new()
-        } else {
-            self.go_announced = true;
-            vec![Notice::all("Go!")]
+            Phase::Countdown { ends_at } if now >= ends_at => {
+                self.phase = Phase::Running { started_at: now };
+                let mut notices = vec![Notice::all("Go!")];
+                for entry in self.entries.values_mut() {
+                    entry.next = 1;
+                }
+                notices.extend(self.entries.keys().map(|&id| self.target(id, 1)));
+                notices
+            }
+            Phase::Running { started_at } if now.duration_since(started_at) >= RUN_LIMIT => {
+                for entry in self.entries.values_mut().filter(|entry| entry.result.is_none()) {
+                    entry.withdrawn = true;
+                }
+                self.finish_if_ready()
+            }
+            _ => Vec::new(),
         }
     }
 
     pub(crate) fn depart(&mut self, id: u16) -> Vec<Notice> {
-        if self.green.is_none() {
-            self.entries.remove(&id);
-        } else if let Some(entry) = self
-            .entries
-            .get_mut(&id)
-            .filter(|entry| entry.result.is_none())
-        {
-            entry.withdrawn = true;
+        match self.phase {
+            Phase::Lobby | Phase::Countdown { .. } => {
+                if self.entries.remove(&id).is_some() && matches!(self.phase, Phase::Countdown { .. }) {
+                    return self.cancel_start("A racer left.");
+                }
+            }
+            Phase::Running { .. } => {
+                if let Some(entry) = self.entries.get_mut(&id).filter(|entry| entry.result.is_none()) {
+                    entry.withdrawn = true;
+                }
+            }
         }
         self.finish_if_ready()
     }
 
     fn finish_if_ready(&mut self) -> Vec<Notice> {
-        if self.green.is_none()
+        if !matches!(self.phase, Phase::Running { .. })
             || self
                 .entries
                 .values()
@@ -388,9 +418,85 @@ impl Race {
             })
             .collect();
         self.entries.clear();
-        self.green = None;
+        self.phase = Phase::Lobby;
         vec![Notice::all(
             "Race ended. Use /race results for the standings",
         )]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::VehicleState;
+
+    fn driving(vehicle: u32, x: f32) -> State {
+        let position = [x, 0.0, 0.0];
+        State {
+            seq: 0,
+            position,
+            heading: 0.0,
+            model: None,
+            weapon: 0,
+            health: 100.0,
+            combat_flags: 0,
+            vehicle: Some(VehicleState {
+                id: vehicle, model: 1, seat: 0, position,
+                quat: [0.0, 0.0, 0.0, 1.0], velocity: [0.0; 3],
+            }),
+        }
+    }
+
+    fn staged() -> (Race, Instant) {
+        let mut race = Race::new(Course::parse("Track\n0 0 0 3\n15 0 0 3").unwrap());
+        let now = Instant::now();
+        race.command(1, "One", "join", now);
+        race.command(2, "Two", "join", now);
+        race.movement(1, driving(10, 0.0), now);
+        race.movement(2, driving(11, 1.0), now);
+        assert!(race.command(1, "One", "start", now)[0].text.contains("starts in"));
+        (race, now)
+    }
+
+    #[test]
+    fn countdown_cancels_for_early_exit_vehicle_swap_stale_state_or_departure() {
+        for (state, elapsed) in [
+            (driving(10, 5.0), Duration::from_millis(100)),
+            (driving(12, 0.0), Duration::from_millis(100)),
+            (driving(10, 0.0), SNAPSHOT_AGE + Duration::from_millis(1)),
+        ] {
+            let (mut race, now) = staged();
+            assert!(race.movement(1, state, now + elapsed)[0].text.contains("Countdown canceled"));
+            assert!(matches!(race.phase, Phase::Lobby));
+            assert_eq!(race.entries.len(), 2);
+        }
+        let (mut race, now) = staged();
+        assert!(race.tick(now + SNAPSHOT_AGE + Duration::from_millis(1))[0].text.contains("Countdown canceled"));
+        let (mut race, _) = staged();
+        assert!(race.depart(2)[0].text.contains("Countdown canceled"));
+        assert_eq!(race.entries.len(), 1);
+        assert!(race.results.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_requires_a_contiguous_crossing_from_outside() {
+        let (mut race, start) = staged();
+        let green = start + COUNTDOWN;
+        for seconds in 1..=10 {
+            let at = start + Duration::from_millis(500 * seconds);
+            race.movement(1, driving(10, 0.0), at);
+            race.movement(2, driving(11, 1.0), at);
+            race.tick(at);
+        }
+        assert!(matches!(race.phase, Phase::Running { .. }));
+
+        let at = green + Duration::from_millis(30);
+        assert!(race.movement(1, driving(10, 15.0), at).is_empty());
+        assert!(race.movement(1, driving(10, 15.0), at + Duration::from_millis(30)).is_empty());
+        assert!(race.movement(1, driving(10, 11.0), at + Duration::from_millis(60)).is_empty());
+        assert!(race.movement(1, driving(12, 15.0), at + Duration::from_millis(90)).is_empty());
+        assert!(race.movement(1, driving(12, 11.0), at + Duration::from_millis(120)).is_empty());
+        let notices = race.movement(1, driving(12, 19.0), at + Duration::from_millis(150));
+        assert!(notices[0].text.contains("finished in"));
     }
 }

@@ -50,9 +50,9 @@ Use the game's normal vehicle controls to approach, enter, and leave vehicles. S
 
 1. Join a server with a configured street course. Open **F4** and use `/race status` to see the course name and start coordinates. Ask the host for the nearest landmark if you need directions.
 2. Each driver enters `/race join`. Drive separate vehicles into the start zone and stay there. Once everyone is ready, any registered driver can use `/race start`.
-3. Wait for **Go!**. Drive through the checkpoints in order. The HUD gives the next checkpoint's coordinates and radius. Use `/race where` to see your current coordinates and `/race status` to repeat the target.
+3. Wait for **Go!**. Leaving the start zone, changing cars, or losing connection during the countdown cancels the start. Once everyone is back in position, use `/race start` again. After **Go!**, drive through the checkpoints in order. Use `/race where` to see your coordinates and `/race status` to repeat the next checkpoint.
 
-4. After the race, use `/race results` to display the standings. Use `/race leave` to withdraw. Leaving or disconnecting mid-race records a DNF, and the server ends any unfinished run after 15 minutes.
+4. If a checkpoint misses you after a connection interruption, drive out of the marked radius and cross it again. Use `/race results` after the race or `/race leave` to withdraw. Leaving or disconnecting mid-race records a DNF. The server ends unfinished runs after 15 minutes.
 
 If the host set up event arenas, the game shows the arena name when you enter. Wanted suppression applies inside the arena. On a server with PvP enabled, both players must be inside the same arena for a hit to count.
 
